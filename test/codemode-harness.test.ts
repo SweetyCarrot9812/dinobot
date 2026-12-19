@@ -54,6 +54,7 @@ test("empty plugin configuration still offers and executes native tools through 
 			);
 		},
 		fauxAssistantMessage("done"),
+		fauxAssistantMessage("remaining TODO is unfinished"),
 	]);
 	await send();
 	expect(prompt).toContain("Batch independent reads");
@@ -190,13 +191,14 @@ test("live and replayed TUI todo state survives a later script failure", async (
 
 test("status receipts remain queryable after a cell, and another conversation cannot read them", async () => {
 	const { bot, faux, conversation, send, results } = await setup();
-	faux.setResponses([cell('await tools.todo_write({todos:[{id:"x",content:"done"}]});'), fauxAssistantMessage("done")]);
+	faux.setResponses([cell('await tools.todo_write({todos:[{id:"x",content:"done"}]});'), fauxAssistantMessage("done"), fauxAssistantMessage("remaining TODO is unfinished")]);
 	await send();
 	const id = ((await results())[0]!.details as { codemodeTaskId: number }).codemodeTaskId;
 	expect(id).toBeGreaterThan(0);
 	faux.setResponses([
 		fauxAssistantMessage(fauxToolCall("codemode_status", { task_id: id }), { stopReason: "toolUse" }),
 		fauxAssistantMessage("checked"),
+		fauxAssistantMessage("remaining TODO is unfinished"),
 	]);
 	await send();
 	expect((await results()).at(-1)?.content).toEqual(
@@ -301,3 +303,46 @@ test("background task spawned inside a failed cell survives; timeout observes it
 		await conversation.abort(context, { background: true });
 	}
 }, 5000);
+
+test("a human ask registered inside codemode reaches the cell details and the TUI state", async () => {
+	const { bot, faux, conversation, send, results } = await setup();
+	const state = new ChatState();
+	const stream = await watchEvents(bot.harness, conversation.id, context);
+	state.apply(stream.snapshot, Date.now());
+	stream.start(async (events) => {
+		for (const event of events) state.apply(event, Date.now());
+	});
+	faux.setResponses([
+		cell(
+			'await Promise.allSettled([' +
+				'tools.ask({to:"human",kind:"decision",question:"pick one",options:["alpha","beta"],default:"alpha",deadline_ms:60000}),' +
+				'tools.ask({to:"human",kind:"decision",question:"pick two",options:["gamma","delta"],default:"gamma",deadline_ms:60000})' +
+			']);',
+		),
+		fauxAssistantMessage("done"),
+		fauxAssistantMessage("remaining TODO is unfinished"),
+	]);
+	try {
+		await send();
+		await Bun.sleep(25);
+		const final = (await results())[0]!;
+		expect(final.isError).toBe(false);
+		const details = final.details as { asks?: { id: string; question: string; state: string }[] };
+		// Both nested human asks must be forwarded in the cell details; dropping them hides questions from every UI.
+		expect(details.asks?.length).toBe(2);
+		expect(details.asks?.map((ask) => ask.question).sort()).toEqual(["pick one", "pick two"]);
+		const open = [...state.data.asks.values()].filter((ask) => ask.to === "human" && ask.state === "open");
+		expect(open.length).toBe(2);
+		// A fresh attach replays the durable entries and must see the same open asks.
+		const replay = new ChatState();
+		const snapshot = await watchEvents(bot.harness, conversation.id, context);
+		try {
+			replay.apply(snapshot.snapshot, Date.now());
+			expect([...replay.data.asks.values()].filter((ask) => ask.to === "human" && ask.state === "open").length).toBe(2);
+		} finally {
+			await snapshot.stop();
+		}
+	} finally {
+		await stream.stop();
+	}
+});

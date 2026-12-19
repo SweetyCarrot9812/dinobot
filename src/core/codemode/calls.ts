@@ -86,10 +86,34 @@ async function update(
 							? { subagents: details.subagents }
 							: {}
 				: {};
+		// ask/answer/task_output/dag_step report human questions as `ask`, `relayed` or `asks[]` in their details.
+		// Forward them into the cell details merged by id: the TUI picker and the desktop ask bar read only these
+		// details, so a nested ask that never reaches them is invisible to the human and silently defaults.
+		const reported: unknown[] = [];
+		if (typeof details === "object" && details !== null && !Array.isArray(details)) {
+			if (typeof details.ask === "object" && details.ask !== null) reported.push(details.ask);
+			if (typeof details.relayed === "object" && details.relayed !== null) reported.push(details.relayed);
+			if (Array.isArray(details.asks)) reported.push(...details.asks);
+		}
+		// Entries arrive JSON-encoded through the tool details path, so they are already JsonValue-shaped.
+		let asksMerged: JsonValue[] | undefined;
+		if (reported.length > 0) {
+			const merged = new Map<string, JsonValue>();
+			for (const prior of Array.isArray(old.asks) ? old.asks : []) {
+				if (typeof prior === "object" && prior !== null && typeof (prior as { id?: unknown }).id === "string")
+					merged.set((prior as { id: string }).id, prior as JsonValue);
+			}
+			for (const next of reported) {
+				if (typeof next === "object" && next !== null && typeof (next as { id?: unknown }).id === "string")
+					merged.set((next as { id: string }).id, next as JsonValue);
+			}
+			asksMerged = [...merged.values()];
+		}
 		// Small progress only. Full results belong in the durable call receipt, not every UI update.
 		slot.details = {
 			...old,
 			...more,
+			...(asksMerged === undefined ? {} : { asks: asksMerged }),
 			codemodeCalls: doc.calls.map(({ id, name, status, error, preview, detail, startedAt, endedAt }) => ({
 				id,
 				name,
