@@ -556,7 +556,7 @@ index 38f93034aed576dbc09b69c06534e5be52bc57c6..735821ec846abda7572d408171dd70e5
                  parts.push(`[Assistant]: ${text.join("\n")}`);
              if (calls.length > 0)
 diff --git a/dist/harness/context.js b/dist/harness/context.js
-index e6e697b17bbf2ebcf8844c8fa273766c2875e8c3..85a11f000d9d5ff8e6cd72efecb3a2c661e8dffa 100644
+index e6e697b17bbf2ebcf8844c8fa273766c2875e8c3..20497d5f7a236a17ccc8339e7f1ac30a9c67f151 100644
 --- a/dist/harness/context.js
 +++ b/dist/harness/context.js
 @@ -50,7 +50,19 @@ export async function deriveContext(storage, conversationId, bounds, context) {
@@ -580,6 +580,23 @@ index e6e697b17bbf2ebcf8844c8fa273766c2875e8c3..85a11f000d9d5ff8e6cd72efecb3a2c6
  }
  /** The raw active entries within captured bounds, without deriving model context. */
  export async function activeEntries(storage, conversationId, bounds, context) {
+@@ -64,11 +76,16 @@
+     const range = [];
+     let cursor;
+     do {
++        context.abortSignal?.throwIfAborted();
+         const page = await storage.scanEntries(head === undefined
+             ? { conversationId, maxEntryId: bounds.tail }
+             : { conversationId, minEntryId: head.head, maxEntryId: bounds.tail }, SCAN_PAGE_SIZE, cursor, context);
++        context.abortSignal?.throwIfAborted();
+         range.push(...page.items);
+         cursor = page.next;
++        // SQLite pages can resolve on the same turn; let I/O and disconnects run between pages.
++        if (cursor !== undefined)
++            await new Promise(resolve => setTimeout(resolve, 0));
+     } while (cursor !== undefined);
+     return range.reverse();
+ }
 diff --git a/dist/harness/generation.d.ts b/dist/harness/generation.d.ts
 index ecdb130a93d5c388f2090eb39cffde0fdfe48bc4..ccd0557bdafa606dadac6d3a2c264d7664a2f690 100644
 --- a/dist/harness/generation.d.ts
@@ -593,130 +610,6 @@ index ecdb130a93d5c388f2090eb39cffde0fdfe48bc4..ccd0557bdafa606dadac6d3a2c264d76
  } | {
      phase: "request";
      attempt: number;
-diff --git a/dist/harness/generation.js b/dist/harness/generation.js
-index 548358eb9904ef6ce82ed3346e94984d50f826ef..65de96a6d46e13b8ba490ae3cc10abe1b6b0ed63 100644
---- a/dist/harness/generation.js
-+++ b/dist/harness/generation.js
-@@ -5,6 +5,7 @@ import { getCurrentTools } from "@earendil-works/pi-ai/utils/transcript";
- import { AssistantEntry, ResetEntry, SystemEntry, UserEntry } from "../entries.js";
- import { defineTask } from "../tasks.js";
- import { addTools } from "./agent.js";
-+import { modelCompactionPolicy } from "./compaction-policy.js";
- import { createCompaction, estimateContext, selectCut } from "./compaction.js";
- import { applyBoundary, prepareBoundary } from "./inbox.js";
- import { assignJson } from "./json.js";
-@@ -37,13 +38,22 @@ export const GenerationTask = defineTask({
-             const resolved = model === undefined ? undefined : runtime.models.getModel(model.provider, model.modelId);
-             if (model === undefined || resolved === undefined)
-                 return failNoModel(runtime, model, context);
--            const { attempt, compacted, overflow } = task.state.checkpoint;
-+            const { attempt, compacted, overflow, threshold: blocked } = task.state.checkpoint;
-             if (compacted !== undefined && overflow !== undefined) {
-                 const [outcome] = await runtime.outcomes([compacted], context);
-                 if (outcome?.status !== "completed" || outcome.result.entryId === undefined) {
-                     return failModelError(runtime, overflow, context);
-                 }
-             }
-+            // Upstream 89e5c2c0: a threshold compaction that found nothing to compact or was declined leaves a request
-+            // that may still fit. One that failed left a context it judged too large: sending it would at best leave no
-+            // room for the answer.
-+            if (compacted !== undefined && blocked === true) {
-+                const [outcome] = await runtime.outcomes([compacted], context);
-+                if (outcome !== undefined && outcome.status !== "completed") {
-+                    return failModelError(runtime, compactionFailure(outcome), context);
-+                }
-+            }
-             const view = await runtime.context(conversationId, context);
-             const shown = replaySections(view.messages);
-             const report = (error) => runtime.report(error);
-@@ -60,13 +70,13 @@ export const GenerationTask = defineTask({
-             const desired = await renderSections(agent.sections, input, shown, report, context);
-             const entries = planSystemEntries(view, desired, agent.tools, runtime.now());
-             const threshold = compacted === undefined
--                ? thresholdCompaction(view, entries, resolved.contextWindow, settings.compaction)
-+                ? thresholdCompaction(view, entries, resolved.contextWindow, modelCompactionPolicy(settings, resolved.contextWindow))
-                 : undefined;
-             if (threshold === "blocking") {
-                 // Compact first and prepare again; the transcript is unchanged until the compaction appends.
-                 await runtime.commit(async (tx) => {
-                     const child = await createCompaction(tx, conversationId, { reason: "threshold" }, runtime.taskId);
--                    const checkpoint = { phase: "prepare", attempt, compacted: child };
-+                    const checkpoint = { phase: "prepare", attempt, compacted: child, threshold: true };
-                     return { status: "waiting", checkpoint, on: [child], policy: "allSettled" };
-                 }, context);
-                 return;
-@@ -117,6 +127,7 @@ export const GenerationTask = defineTask({
-                 sessionId: await ensureProviderSessionId(runtime, context),
-                 ...(thinkingLevel === "off" ? {} : { reasoning: thinkingLevel }),
-             };
-+            await runtime.beforeModelRequest(context);
-             const message = await streamResponse(runtime, model, messages, options, attempt, context);
-             const request = { attempt, compacted, model: ref, cutoff, messages: view.messages };
-             await classify(runtime, request, message, context);
-@@ -140,6 +151,7 @@ export const GenerationTask = defineTask({
-             if (model === undefined)
-                 return failNoModel(runtime, ref, context);
-             await runtime.sleep(pollAt, context);
-+            await runtime.beforeModelRequest(context);
-             const message = await runtime.models.fetchDeferred(model, handle, { signal: runtime.signal });
-             const request = { attempt, compacted, model: ref, cutoff, pollAt };
-             await classify(runtime, request, message, context);
-@@ -208,20 +220,34 @@ function createToolTask(tx, runtime, assistant, callId) {
- }
- /**
-  * Which threshold compaction preparation starts before its request (spec §8.3): `blocking` above
-- * `contextWindow - reserveTokens`, `background` above the background threshold, and only when range selection finds a
-+ * the model-sized ratio/cap/reserve threshold, `background` above the background threshold, and only when range selection finds a
-  * cut. The caller starts a background one only while no compaction is listed.
-  */
- function thresholdCompaction(view, planned, contextWindow, policy) {
-     if (!policy.enabled || contextWindow <= 0)
-         return undefined;
-     const tokens = estimateContext(view, planned.flatMap((entry) => entry.model ?? []));
--    const blocking = contextWindow - policy.reserveTokens;
-+    const blocking = policy.blockingTokens;
-     const background = blocking - policy.backgroundTokens;
-     const over = tokens > blocking ? "blocking" : policy.backgroundTokens > 0 && tokens > background ? "background" : undefined;
-     if (over === undefined || selectCut(view, policy.keepRecentTokens) === undefined)
-         return undefined;
-     return over;
- }
-+/** Error text for a generation whose blocking compaction ended without completing. */
-+function compactionFailure(outcome) {
-+    switch (outcome.status) {
-+        case "failed":
-+        case "faulted":
-+            return `Compaction failed: ${outcome.error.message}`;
-+        case "orphaned":
-+            return `Compaction failed: ${outcome.reason}`;
-+        case "aborted":
-+            return "Compaction was aborted";
-+        default:
-+            return `Compaction ended: ${outcome.status}`;
-+    }
-+}
- /** Settle the run's inputs `unanswered` with `model_error` and fail with `text`. */
- async function failModelError(runtime, text, context) {
-     await runtime.commit(async (tx) => {
-@@ -273,6 +299,8 @@ async function streamResponse(runtime, model, messages, options, attempt, contex
-             const message = copyJson(partial, { omitUndefinedProperties: true });
-             await runtime.commit(async (tx) => {
-                 const live = await tx.doc(LiveDoc, runtime.conversationId);
-+                if (live.run?.taskId !== runtime.taskId || live.generation?.attempt !== attempt)
-+                    throw new Error("Streaming generation ownership changed");
-                 live.generation ??= { attempt };
-                 assignJson(live.generation, "message", message);
-                 return undefined;
-@@ -344,7 +372,8 @@ async function classify(runtime, request, message, context) {
-     const settings = runtime.settings;
-     const overflow = message.stopReason === "error" && isContextOverflow(message);
-     if (overflow && compacted === undefined && settings.compaction.enabled) {
--        const policy = settings.compaction;
-+        const model = runtime.models.getModel(ref.provider, ref.modelId);
-+        const policy = modelCompactionPolicy(settings, model?.contextWindow ?? 0);
-         const view = await runtime.context(conversationId, context, cutoff);
-         if (selectCut(view, policy.keepRecentTokens) !== undefined) {
-             const text = message.errorMessage ?? "Context overflow";
 diff --git a/dist/harness/harness.js b/dist/harness/harness.js
 index 22b0bbe007354343d7e2502a0b007d6607d5014f..d26dde26b266a0ca6699e3ca041a80d0ea87c9bc 100644
 --- a/dist/harness/harness.js
@@ -741,80 +634,6 @@ index c485fb9c12cceec9448762f7bc05b67d6ca916d2..9091853254cf2c1e26390d9818c76050
      /** Resolve a conversation's agent against a snapshot; the runtime calls it at most once per phase. */
      readonly agent: (conversationId: ConversationId, snapshot: RegistrySnapshot, context: Context) => Promise<Agent>;
      /** Resolve the settings; read at each access. */
-diff --git a/dist/harness/scheduler.js b/dist/harness/scheduler.js
-index 4e2d00f0d3539bb9ada6195d0979fda171f14ad0..6e4dcf105fe2be9379ae7049670ab1c3b9d0dd80 100644
---- a/dist/harness/scheduler.js
-+++ b/dist/harness/scheduler.js
-@@ -27,6 +27,7 @@ export class TaskScheduler {
-     #storage;
-     #registry;
-     #models;
-+    #beforeModelRequest;
-     #agent;
-     #settings;
-     #env;
-@@ -43,6 +44,8 @@ export class TaskScheduler {
-     #idleWaiters = new Waiters();
-     /** Definition whose migration failed per task; retried only once the registry resolves another definition. */
-     #failedMigrations = new Map();
-+    /** Failed scheduler settlement is not durable progress. Retry only after its task changes or reopen. */
-+    #failedSteps = new Map();
-     /** Owner task of each loaded conversation, `null` when ownerless. */
-     #edges = new Map();
-     /** Tasks that own a loaded conversation; their nodes stay in `#settled` once terminal. */
-@@ -66,6 +69,7 @@ export class TaskScheduler {
-         this.#storage = options.storage;
-         this.#registry = options.registry;
-         this.#models = options.models;
-+        this.#beforeModelRequest = options.beforeModelRequest;
-         this.#agent = options.agent;
-         this.#settings = options.settings;
-         this.#env = options.env;
-@@ -210,6 +214,7 @@ export class TaskScheduler {
-                 continue;
-             changed = true;
-             const record = change.value;
-+            this.#failedSteps.delete(record.id);
-             const previous = this.#live.get(record.id);
-             if (failedOutcome(record) && (previous === undefined || !failedOutcome(previous)))
-                 failed.push(record.id);
-@@ -594,7 +599,7 @@ export class TaskScheduler {
-                 // Taken once per pass, and only when some task is a candidate.
-                 let snapshot;
-                 for (const record of [...this.#live.values()]) {
--                    if (this.#invocations.has(record.id) || this.#waitingOn(record, owned).length > 0)
-+                    if (this.#failedSteps.has(record.id) || this.#invocations.has(record.id) || this.#waitingOn(record, owned).length > 0)
-                         continue;
-                     if (record.state.status === "completing")
-                         continue;
-@@ -691,6 +696,8 @@ export class TaskScheduler {
-         return { scheduling, tasks };
-     }
-     #inspectTask(record, snapshot, owned) {
-+        if (this.#failedSteps.has(record.id))
-+            return { kind: "blocked", reason: "settlement_failed", error: this.#failedSteps.get(record.id) };
-         if (this.#invocations.has(record.id))
-             return { kind: "running" };
-         if (record.state.status === "completing")
-@@ -842,6 +849,7 @@ export class TaskScheduler {
-         }
-         catch (error) {
-             this.#end(invocation);
-+            this.#failedSteps.set(invocation.taskId, error);
-             if (!this.#closing)
-                 this.#report(error);
-             return undefined;
-@@ -962,6 +970,10 @@ export class TaskScheduler {
-             conversationId: invocation.conversationId,
-             signal: invocation.controller.signal,
-             models: this.#models,
-+            beforeModelRequest: (context) => this.#read(invocation, async () => {
-+                await this.#beforeModelRequest(invocation.conversationId, context);
-+                invocation.controller.signal.throwIfAborted();
-+            }),
-             agent: (context) => invocation.ended ? Promise.reject(endedError(invocation)) : awaitWithContext(agent(), context),
-             get settings() {
-                 return settings();
 diff --git a/dist/harness/types.d.ts b/dist/harness/types.d.ts
 index 90a829b623022eab2a03c82696b9e84a868a2bff..bf3ac71cc6c404b8504834440f972721b13e5648 100644
 --- a/dist/harness/types.d.ts
@@ -888,7 +707,7 @@ index 026df30ec4b48db5a4ccf72508954e6aa0b052e1..0d5a98ac408982ee5f7213e234a1863c
                  }
              }
 diff --git a/dist/storage/sqlite/storage.js b/dist/storage/sqlite/storage.js
-index e425feb4e4be65e9aaf45e8fe1c130cf04bb1bc5..d6828e205db4ab3b93586e298757154faee949b6 100644
+index e425feb4e4be65e9aaf45e8fe1c130cf04bb1bc5..c31755c6616297107d4ec81afb7a5a96671ac650 100644
 --- a/dist/storage/sqlite/storage.js
 +++ b/dist/storage/sqlite/storage.js
 @@ -72,9 +72,10 @@ export class SqliteStorage {
@@ -929,13 +748,18 @@ index e425feb4e4be65e9aaf45e8fe1c130cf04bb1bc5..d6828e205db4ab3b93586e298757154f
          return seq;
      }
      async mintId() {
-@@ -389,6 +393,28 @@ export class SqliteStorage {
+@@ -386,9 +390,32 @@ export class SqliteStorage {
+         const tail = await executor.all(`SELECT seq, kind, version, content FROM document_revisions
+ 				WHERE document_id = ? AND seq > ? AND seq <= ? ORDER BY seq`, id, base.seq, upper);
+-        for (const revision of tail) {
++        for (let index = 0; index < tail.length; index++) {
++            const revision = tail[index];
              if (revision.kind !== "delta" || revision.version !== base.version) {
                  throw new Error(`Document ${id} crosses a stored version boundary without a base`);
              }
 +            // Compatibility for one authenticated pre-CAS history. Never synthesize absent content.
 +            // The replacement bytes, address, base/version, owner task and subsequent paths are all pinned.
-+            const next = tail[tail.indexOf(revision) + 1];
++            const next = tail[index + 1];
 +            if (record.id === 3525 && record.kind === "pi.live" && record.scope.kind === "conversation" &&
 +                record.scope.conversationId === 3524 && record.createdAt === 20788 &&
 +                record.history === "latest" && record.fork === "initial" && base.seq === 117979 && base.version === 1 &&
@@ -996,3 +820,369 @@ index 19096c02e4586347078f08433176ed839bb11a5e..f7fab139c1b112cc4f885e56449364a5
      /** Calls `HarnessOptions.env` for the task's conversation; rejects with its error. */
      env(context: Context): Promise<ExecutionEnv | undefined>;
      /** Handlers of this task's name from the extensions its conversation selects, in extension order. */
+diff --git a/dist/session/session.js b/dist/session/session.js
+index 6f9753ca52b4ebe1969bbb57782b673c6c56ef05..429eeab0260428790d24df569988581e14a870d6 100644
+--- a/dist/session/session.js
++++ b/dist/session/session.js
+@@ -23,6 +23,8 @@
+     #closeListeners = new Set();
+     #host;
+     #tail = Promise.resolve();
++    #fairnessPending = 0;
++    #fairnessStart = 0;
+     #closing;
+     #poison;
+     constructor(storage) {
+@@ -363,7 +365,20 @@
+         return loaded;
+     }
+     #enqueue(job) {
+-        const run = this.#tail.then(job);
++        this.#fairnessPending++;
++        const run = this.#tail.then(async () => {
++            if (this.#fairnessStart === 0) this.#fairnessStart = performance.now();
++            try {
++                return await job();
++            } finally {
++                this.#fairnessPending--;
++                if (this.#fairnessPending > 0 && performance.now() - this.#fairnessStart >= 25) {
++                    await new Promise((resolve) => setTimeout(resolve, 0));
++                    this.#fairnessStart = performance.now();
++                }
++                if (this.#fairnessPending === 0) this.#fairnessStart = 0;
++            }
++        });
+         this.#tail = run.then(() => undefined, () => undefined);
+         return run;
+     }
+diff --git a/dist/harness/generation.js b/dist/harness/generation.js
+index 548358e..2e14468 100644
+--- a/dist/harness/generation.js
++++ b/dist/harness/generation.js
+@@ -5,6 +5,7 @@ import { getCurrentTools } from "@earendil-works/pi-ai/utils/transcript";
+ import { AssistantEntry, ResetEntry, SystemEntry, UserEntry } from "../entries.js";
+ import { defineTask } from "../tasks.js";
+ import { addTools } from "./agent.js";
++import { modelCompactionPolicy } from "./compaction-policy.js";
+ import { createCompaction, estimateContext, selectCut } from "./compaction.js";
+ import { applyBoundary, prepareBoundary } from "./inbox.js";
+ import { assignJson } from "./json.js";
+@@ -15,6 +16,63 @@ import { appendToolResult, harnessError, ToolTask } from "./tool.js";
+ import { recordUsage } from "./usage.js";
+ const PARTIAL_THROTTLE_MS = 100;
+ const DEFAULT_POLL_AFTER_MS = 5000;
++/** A deferred fetch that never answers is a stalled request: bound it like the stream watchdog bounds live streams. */
++const DEFERRED_FETCH_TIMEOUT_MS = 120000;
++const DEFERRED_CANCEL_TIMEOUT_MS = 30000;
++function deferredTimeoutMessage(model, ms) {
++    return {
++        role: "assistant",
++        content: [],
++        api: model.api,
++        provider: model.provider,
++        model: model.id,
++        usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
++        stopReason: "error",
++        errorMessage: `${model.provider}/${model.id} deferred fetch timed out: no response for ${Math.round(ms / 1000)}s`,
++        timestamp: Date.now(),
++    };
++}
++async function fetchDeferredBounded(models, model, handle, options) {
++    const controller = new AbortController();
++    const caller = options.signal;
++    const signal = caller ? AbortSignal.any([caller, controller.signal]) : controller.signal;
++    return await new Promise((resolve, reject) => {
++        const timer = setTimeout(() => {
++            controller.abort(new Error("deferred fetch timeout"));
++            resolve(deferredTimeoutMessage(model, DEFERRED_FETCH_TIMEOUT_MS));
++        }, DEFERRED_FETCH_TIMEOUT_MS);
++        const onAbort = () => {
++            clearTimeout(timer);
++            reject(caller.reason instanceof Error ? caller.reason : new Error("aborted"));
++        };
++        caller?.addEventListener("abort", onAbort, { once: true });
++        const done = () => {
++            clearTimeout(timer);
++            caller?.removeEventListener("abort", onAbort);
++        };
++        models.fetchDeferred(model, handle, { ...options, signal }).then((message) => {
++            done();
++            resolve(message);
++        }, (error) => {
++            done();
++            reject(error);
++        });
++    });
++}
++async function cancelDeferredBounded(models, model, handle, options) {
++    let timer;
++    try {
++        return await Promise.race([
++            models.cancelDeferred(model, handle, options),
++            new Promise((_, reject) => {
++                timer = setTimeout(() => reject(new Error("deferred cancel timeout")), DEFERRED_CANCEL_TIMEOUT_MS);
++            }),
++        ]);
++    }
++    finally {
++        clearTimeout(timer);
++    }
++}
+ /**
+  * Built-in generation task: prepares the positional system prompt and tool loadout, requests or polls the model,
+  * retries, and classifies the response. The run's inputs live in `pi.live.run`.
+@@ -37,13 +95,22 @@ export const GenerationTask = defineTask({
+             const resolved = model === undefined ? undefined : runtime.models.getModel(model.provider, model.modelId);
+             if (model === undefined || resolved === undefined)
+                 return failNoModel(runtime, model, context);
+-            const { attempt, compacted, overflow } = task.state.checkpoint;
++            const { attempt, compacted, overflow, threshold: blocked } = task.state.checkpoint;
+             if (compacted !== undefined && overflow !== undefined) {
+                 const [outcome] = await runtime.outcomes([compacted], context);
+                 if (outcome?.status !== "completed" || outcome.result.entryId === undefined) {
+                     return failModelError(runtime, overflow, context);
+                 }
+             }
++            // Upstream 89e5c2c0: a threshold compaction that found nothing to compact or was declined leaves a request
++            // that may still fit. One that failed left a context it judged too large: sending it would at best leave no
++            // room for the answer.
++            if (compacted !== undefined && blocked === true) {
++                const [outcome] = await runtime.outcomes([compacted], context);
++                if (outcome !== undefined && outcome.status !== "completed") {
++                    return failModelError(runtime, compactionFailure(outcome), context);
++                }
++            }
+             const view = await runtime.context(conversationId, context);
+             const shown = replaySections(view.messages);
+             const report = (error) => runtime.report(error);
+@@ -60,13 +127,13 @@ export const GenerationTask = defineTask({
+             const desired = await renderSections(agent.sections, input, shown, report, context);
+             const entries = planSystemEntries(view, desired, agent.tools, runtime.now());
+             const threshold = compacted === undefined
+-                ? thresholdCompaction(view, entries, resolved.contextWindow, settings.compaction)
++                ? thresholdCompaction(view, entries, resolved.contextWindow, modelCompactionPolicy(settings, resolved.contextWindow))
+                 : undefined;
+             if (threshold === "blocking") {
+                 // Compact first and prepare again; the transcript is unchanged until the compaction appends.
+                 await runtime.commit(async (tx) => {
+                     const child = await createCompaction(tx, conversationId, { reason: "threshold" }, runtime.taskId);
+-                    const checkpoint = { phase: "prepare", attempt, compacted: child };
++                    const checkpoint = { phase: "prepare", attempt, compacted: child, threshold: true };
+                     return { status: "waiting", checkpoint, on: [child], policy: "allSettled" };
+                 }, context);
+                 return;
+@@ -117,6 +184,7 @@ export const GenerationTask = defineTask({
+                 sessionId: await ensureProviderSessionId(runtime, context),
+                 ...(thinkingLevel === "off" ? {} : { reasoning: thinkingLevel }),
+             };
++            await runtime.beforeModelRequest(context);
+             const message = await streamResponse(runtime, model, messages, options, attempt, context);
+             const request = { attempt, compacted, model: ref, cutoff, messages: view.messages };
+             await classify(runtime, request, message, context);
+@@ -140,7 +208,8 @@ export const GenerationTask = defineTask({
+             if (model === undefined)
+                 return failNoModel(runtime, ref, context);
+             await runtime.sleep(pollAt, context);
+-            const message = await runtime.models.fetchDeferred(model, handle, { signal: runtime.signal });
++            await runtime.beforeModelRequest(context);
++            const message = await fetchDeferredBounded(runtime.models, model, handle, { signal: runtime.signal });
+             const request = { attempt, compacted, model: ref, cutoff, pollAt };
+             await classify(runtime, request, message, context);
+         },
+@@ -172,7 +241,7 @@ export const GenerationTask = defineTask({
+             const model = runtime.models.getModel(checkpoint.model.provider, checkpoint.model.modelId);
+             if (model !== undefined) {
+                 try {
+-                    await runtime.models.cancelDeferred(model, checkpoint.handle, { signal: runtime.signal });
++                    await cancelDeferredBounded(runtime.models, model, checkpoint.handle, { signal: runtime.signal });
+                 }
+                 catch (error) {
+                     runtime.report(error);
+@@ -208,20 +277,34 @@ function createToolTask(tx, runtime, assistant, callId) {
+ }
+ /**
+  * Which threshold compaction preparation starts before its request (spec §8.3): `blocking` above
+- * `contextWindow - reserveTokens`, `background` above the background threshold, and only when range selection finds a
++ * the model-sized ratio/cap/reserve threshold, `background` above the background threshold, and only when range selection finds a
+  * cut. The caller starts a background one only while no compaction is listed.
+  */
+ function thresholdCompaction(view, planned, contextWindow, policy) {
+     if (!policy.enabled || contextWindow <= 0)
+         return undefined;
+     const tokens = estimateContext(view, planned.flatMap((entry) => entry.model ?? []));
+-    const blocking = contextWindow - policy.reserveTokens;
++    const blocking = policy.blockingTokens;
+     const background = blocking - policy.backgroundTokens;
+     const over = tokens > blocking ? "blocking" : policy.backgroundTokens > 0 && tokens > background ? "background" : undefined;
+     if (over === undefined || selectCut(view, policy.keepRecentTokens) === undefined)
+         return undefined;
+     return over;
+ }
++/** Error text for a generation whose blocking compaction ended without completing. */
++function compactionFailure(outcome) {
++    switch (outcome.status) {
++        case "failed":
++        case "faulted":
++            return `Compaction failed: ${outcome.error.message}`;
++        case "orphaned":
++            return `Compaction failed: ${outcome.reason}`;
++        case "aborted":
++            return "Compaction was aborted";
++        default:
++            return `Compaction ended: ${outcome.status}`;
++    }
++}
+ /** Settle the run's inputs `unanswered` with `model_error` and fail with `text`. */
+ async function failModelError(runtime, text, context) {
+     await runtime.commit(async (tx) => {
+@@ -245,13 +328,25 @@ async function failNoModel(runtime, ref, context) {
+ /**
+  * Append a committed partial left by an interrupted, aborted, faulted, or orphaned attempt as an aborted assistant
+  * entry; the caller replaces or removes `generation`.
++ *
++ * Tool calls are stripped wholesale. A request-phase partial is an unfinished model response, so none of its tool
++ * calls ever entered the harness tool round: keeping them would persist phantom calls (arguments truncated mid-stream
++ * by the streaming JSON parser, e.g. `{"question":""}`) that no result can ever answer, and later generations imitate
++ * the corrupted entry. When nothing but tool calls remains, the partial carries no observable output and is dropped.
+  */
+ export async function convertPartial(tx, live, conversationId) {
+     const partial = live.generation?.message;
+     if (partial === undefined)
+         return;
+     const message = copyJson(partial);
+-    await appendAssistant(tx, conversationId, { ...message, stopReason: "aborted" });
++    const content = Array.isArray(message.content)
++        ? message.content.filter((block) => block !== null && typeof block === "object" && block.type !== "toolCall")
++        : [];
++    if (content.length === 0)
++        return;
++    for (const block of content)
++        delete block.partialJson;
++    await appendAssistant(tx, conversationId, { ...message, content, stopReason: "aborted" });
+ }
+ /**
+  * Stream one request and return the terminal message. Partials commit as trailing writes at most every 100 ms with one
+@@ -273,6 +368,8 @@ async function streamResponse(runtime, model, messages, options, attempt, contex
+             const message = copyJson(partial, { omitUndefinedProperties: true });
+             await runtime.commit(async (tx) => {
+                 const live = await tx.doc(LiveDoc, runtime.conversationId);
++                if (live.run?.taskId !== runtime.taskId || live.generation?.attempt !== attempt)
++                    throw new Error("Streaming generation ownership changed");
+                 live.generation ??= { attempt };
+                 assignJson(live.generation, "message", message);
+                 return undefined;
+@@ -344,7 +441,8 @@ async function classify(runtime, request, message, context) {
+     const settings = runtime.settings;
+     const overflow = message.stopReason === "error" && isContextOverflow(message);
+     if (overflow && compacted === undefined && settings.compaction.enabled) {
+-        const policy = settings.compaction;
++        const model = runtime.models.getModel(ref.provider, ref.modelId);
++        const policy = modelCompactionPolicy(settings, model?.contextWindow ?? 0);
+         const view = await runtime.context(conversationId, context, cutoff);
+         if (selectCut(view, policy.keepRecentTokens) !== undefined) {
+             const text = message.errorMessage ?? "Context overflow";
+diff --git a/dist/harness/scheduler.js b/dist/harness/scheduler.js
+index 4e2d00f..a870a0c 100644
+--- a/dist/harness/scheduler.js
++++ b/dist/harness/scheduler.js
+@@ -27,6 +27,7 @@ export class TaskScheduler {
+     #storage;
+     #registry;
+     #models;
++    #beforeModelRequest;
+     #agent;
+     #settings;
+     #env;
+@@ -43,6 +44,20 @@ export class TaskScheduler {
+     #idleWaiters = new Waiters();
+     /** Definition whose migration failed per task; retried only once the registry resolves another definition. */
+     #failedMigrations = new Map();
++    /** Failed scheduler settlement is not durable progress. Retry only after its task changes or reopen. */
++    #failedSteps = new Map();
++    /** A step commit that fails once is not necessarily permanent: re-drive with backoff instead of wedging forever. */
++    static FAILED_STEP_BASE_DELAY_MS = 60000;
++    static FAILED_STEP_MAX_DELAY_MS = 600000;
++    static FAILED_STEP_MAX_ATTEMPTS = 12;
++    #failedStepDue(id) {
++        const entry = this.#failedSteps.get(id);
++        if (entry === undefined)
++            return undefined;
++        if (entry.attempts > TaskScheduler.FAILED_STEP_MAX_ATTEMPTS)
++            return "exhausted";
++        return Date.now() >= entry.nextAt ? "ready" : "waiting";
++    }
+     /** Owner task of each loaded conversation, `null` when ownerless. */
+     #edges = new Map();
+     /** Tasks that own a loaded conversation; their nodes stay in `#settled` once terminal. */
+@@ -66,6 +81,7 @@ export class TaskScheduler {
+         this.#storage = options.storage;
+         this.#registry = options.registry;
+         this.#models = options.models;
++        this.#beforeModelRequest = options.beforeModelRequest;
+         this.#agent = options.agent;
+         this.#settings = options.settings;
+         this.#env = options.env;
+@@ -210,6 +226,7 @@ export class TaskScheduler {
+                 continue;
+             changed = true;
+             const record = change.value;
++            this.#failedSteps.delete(record.id);
+             const previous = this.#live.get(record.id);
+             if (failedOutcome(record) && (previous === undefined || !failedOutcome(previous)))
+                 failed.push(record.id);
+@@ -594,7 +611,7 @@ export class TaskScheduler {
+                 // Taken once per pass, and only when some task is a candidate.
+                 let snapshot;
+                 for (const record of [...this.#live.values()]) {
+-                    if (this.#invocations.has(record.id) || this.#waitingOn(record, owned).length > 0)
++                    if ((this.#failedSteps.has(record.id) && this.#failedStepDue(record.id) !== "ready") || this.#invocations.has(record.id) || this.#waitingOn(record, owned).length > 0)
+                         continue;
+                     if (record.state.status === "completing")
+                         continue;
+@@ -691,6 +708,11 @@ export class TaskScheduler {
+         return { scheduling, tasks };
+     }
+     #inspectTask(record, snapshot, owned) {
++        if (this.#failedSteps.has(record.id)) {
++            const entry = this.#failedSteps.get(record.id);
++            const due = this.#failedStepDue(record.id);
++            return { kind: "blocked", reason: due === "exhausted" ? "settlement_failed" : "settlement_retry", error: entry.error, attempts: entry.attempts, nextAt: entry.nextAt };
++        }
+         if (this.#invocations.has(record.id))
+             return { kind: "running" };
+         if (record.state.status === "completing")
+@@ -842,8 +864,23 @@ export class TaskScheduler {
+         }
+         catch (error) {
+             this.#end(invocation);
++            const previous = this.#failedSteps.get(invocation.taskId);
++            const attempts = (previous?.attempts ?? 0) + 1;
++            const delay = Math.min(TaskScheduler.FAILED_STEP_BASE_DELAY_MS * 2 ** (attempts - 1), TaskScheduler.FAILED_STEP_MAX_DELAY_MS);
++            this.#failedSteps.set(invocation.taskId, { error, attempts, nextAt: Date.now() + delay });
+             if (!this.#closing)
+                 this.#report(error);
++            // Re-drive: after the backoff this task must become eligible again, so nudge the reserve loop.
++            setTimeout(() => {
++                if (!this.#closing) {
++                    try {
++                        this.#reserve();
++                    }
++                    catch (reserveError) {
++                        this.#report(reserveError);
++                    }
++                }
++            }, delay).unref?.();
+             return undefined;
+         }
+     }
+@@ -962,6 +999,10 @@ export class TaskScheduler {
+             conversationId: invocation.conversationId,
+             signal: invocation.controller.signal,
+             models: this.#models,
++            beforeModelRequest: (context) => this.#read(invocation, async () => {
++                await this.#beforeModelRequest(invocation.conversationId, context);
++                invocation.controller.signal.throwIfAborted();
++            }),
+             agent: (context) => invocation.ended ? Promise.reject(endedError(invocation)) : awaitWithContext(agent(), context),
+             get settings() {
+                 return settings();
