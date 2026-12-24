@@ -10,7 +10,7 @@ index d33b806..e1d7c79 100644
 +    // invalid_argument whose text ends in this advice; the identical request succeeds
 +    // minutes later in the same conversation, so the error is transient despite its
 +    // validation-flavoured code (earendil-works/pi#15234).
-+    "please try a different model",
++    "there is an issue with this request, please try a different model",
  ]);
  export const DEFAULT_MAX_AGENT_RETRY_DELAY_MS = 60_000;
  export function retryDelayMs(policy, attempt) {
