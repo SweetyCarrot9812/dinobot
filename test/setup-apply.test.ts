@@ -161,6 +161,64 @@ function expectUntouched(world: World): void {
 }
 
 describe("applyManifestChange", () => {
+	for (const winner of ["expected", "other-manifest", "never-ready", "trailing-output", "native-no-log"] as const) {
+		test(`a lock loser waits for a delayed ${winner} winner without rollback or another spawn`, async () => {
+			const world = new World();
+			const ports = world.ports();
+			let spawned = false;
+			let spawns = 0;
+			const outcome = await applyManifestChange(request(), {
+				...ports,
+				spawn: async () => {
+					expect(world.journals.get(PATH)?.contended).toBe(true);
+					await expect(recoverInterruptedApply(PATH, { ...ports, info: async () => undefined })).rejects.toThrow("Setup is unconfirmed");
+					spawns++;
+					spawned = true;
+					world.procs.set(900, { pid: 900, sha: sha256Hex(CANDIDATE), alive: true, answering: false,
+						...(winner === "expected" || winner === "other-manifest" ? { answerAt: world.time + 1_000 } : {}), ignoreTerm: true, ignoreKill: true });
+					return { pid: 200, exited: () => true, ...(winner === "trailing-output" ? {} : { exitCode: () => 75 }) };
+				},
+				info: async () => {
+					const info = await ports.info();
+					return info && info.pid === 900 && winner === "other-manifest" ? { ...info, manifestPath: "/other/dinobot.yaml" } : info;
+				},
+				logTail: async () => winner === "native-no-log" ? "unrelated winner output" : spawned ? `dinobot: another dinobot daemon is already running for /data${winner === "trailing-output" ? "\ninitializing winner" : ""}` : "previous log",
+			}, LIMITS);
+			expect(outcome.status).toBe(winner === "expected" ? "applied" : "failed");
+			expect(spawns).toBe(1);
+			expect(world.files.get(PATH)).toBe(CANDIDATE);
+			expect(world.alive()).toEqual([900]);
+			expect(world.log.some(line => line.startsWith("kill"))).toBe(false);
+			expect(world.journals.size).toBe(winner === "expected" ? 0 : 1);
+			if (winner !== "expected") {
+				expect(outcome).toMatchObject({ candidateRetained: true });
+				await expect(recoverInterruptedApply(PATH, {
+					...ports, info: async () => { throw new Error("still starting"); },
+				})).rejects.toThrow("Setup is unconfirmed");
+				expect(world.files.get(PATH)).toBe(CANDIDATE);
+				if (winner === "other-manifest") {
+					await expect(recoverInterruptedApply(PATH, {
+						...ports, info: async () => ({ ...(await ports.info())!, manifestPath: "/other/dinobot.yaml" }),
+					})).rejects.toThrow("Setup is unconfirmed");
+				}
+				world.procs.get(900)!.answering = true;
+				expect(await recoverInterruptedApply(PATH, ports)).toBe("completed");
+				expect(world.journals.size).toBe(0);
+			}
+		});
+	}
+	test("ordinary child exit ignores an unrelated lock refusal in shared logs", async () => {
+		const world = new World();
+		world.boot = () => "exit";
+		const ports = world.ports();
+		const outcome = await applyManifestChange(request(), { ...ports,
+			spawn: async path => ({ ...await ports.spawn(path), exitCode: () => 1 }),
+			logTail: async () => "another dinobot daemon is already running for /other",
+		}, LIMITS);
+		expect(outcome.status).toBe("failed");
+		expect(world.files.get(PATH)).toBe(BASE);
+		expect(world.journals.size).toBe(0);
+	});
 	test("applies: CAS write with backup, graceful stop, spawn only after the old pid is gone, journal cleared", async () => {
 		const world = new World();
 		expect(await applyManifestChange(request(), world.ports(), LIMITS)).toEqual({ status: "applied" });

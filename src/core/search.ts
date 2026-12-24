@@ -117,8 +117,14 @@ export function openSessionIndex(harness: Harness, path: string, database?: Data
 	// Stream delivery and newest-first partial scans cannot establish a contiguous watermark.
 	// Old indexes start at zero once, repairing any historical gaps.
 	db.run("CREATE TABLE IF NOT EXISTS search_checkpoint (conversation_id INTEGER PRIMARY KEY, entry_id INTEGER NOT NULL)");
+	// Newest-first scans cannot checkpoint a high watermark before they finish. They instead persist their opaque cursor
+	// after every committed page, so a restart resumes the same scan instead of restarting a multi-hour backlog scan.
+	db.run("CREATE TABLE IF NOT EXISTS search_scan_state (conversation_id INTEGER PRIMARY KEY, cursor TEXT NOT NULL, high INTEGER NOT NULL)");
 	const newest = db.prepare<{ id: number }, [number]>("SELECT entry_id AS id FROM search_checkpoint WHERE conversation_id = ?");
 	const checkpoint = db.prepare("INSERT INTO search_checkpoint VALUES (?, ?) ON CONFLICT(conversation_id) DO UPDATE SET entry_id = max(entry_id, excluded.entry_id)");
+	const readScanCursor = db.prepare<{ cursor: string; high: number }, [number]>("SELECT cursor, high FROM search_scan_state WHERE conversation_id = ?");
+	const writeScanCursor = db.prepare("INSERT INTO search_scan_state VALUES (?, ?, ?) ON CONFLICT(conversation_id) DO UPDATE SET cursor = excluded.cursor, high = excluded.high");
+	const deleteScanCursor = db.prepare("DELETE FROM search_scan_state WHERE conversation_id = ?");
 	type IndexedEntry = { id: number; conversationId: number; role: string; text: string; at: number };
 	const project = (entries: readonly EntryRecord[]): IndexedEntry[] => entries.flatMap((entry) => {
 		const text = entryText(entry);
@@ -127,6 +133,15 @@ export function openSessionIndex(harness: Harness, path: string, database?: Data
 	const insert = db.transaction((entries: readonly IndexedEntry[]) => {
 		for (const entry of entries) {
 			if (insertEntry.run(entry.id, entry.conversationId, entry.role, entry.at).changes > 0) insertBody.run(entry.id, entry.text);
+		}
+	});
+	const insertScanPage = db.transaction((entries: readonly IndexedEntry[], conversationId: number, next: unknown, high: number) => {
+		insert(entries);
+		if (next === undefined) {
+			deleteScanCursor.run(conversationId);
+			checkpoint.run(conversationId, high);
+		} else {
+			writeScanCursor.run(conversationId, JSON.stringify(next), high);
 		}
 	});
 
@@ -159,26 +174,52 @@ export function openSessionIndex(harness: Harness, path: string, database?: Data
 		if (pending.length > 0 && timer === undefined) timer = setTimeout(flush, 0);
 	});
 
-	async function catchUp(context: Context) {
+	async function catchUpOnce(context: Context) {
 		if (closed) return;
 		const threads = await listThreads(harness, context);
+		// Resolved history reads must not monopolize the event loop across conversations.
+		let first = true;
 		for (const conversationId of new Set(Object.values(threads))) {
+			if (!first) {
+				await new Promise<void>((resolve) => setImmediate(resolve));
+				if (closed) return;
+			}
+			first = false;
 			const conversation = await harness.conversation(conversationId, context);
 			if (closed) return;
 			if (!conversation) continue;
 			const after = newest.get(conversationId)?.id ?? 0;
 			let high = after;
-			let cursor: Parameters<typeof conversation.entries>[2];
+			let cursor: unknown;
+			const saved = readScanCursor.get(conversationId);
+			if (saved != null) {
+				try {
+					cursor = JSON.parse(saved.cursor);
+					high = Math.max(high, saved.high);
+				} catch {
+					deleteScanCursor.run(conversationId);
+				}
+			}
 			do {
-				const page = await conversation.entries({ minEntryId: (after + 1) as EntryId }, PAGE, cursor, context);
+				const page = await conversation.entries({ minEntryId: (after + 1) as EntryId }, PAGE, cursor as Parameters<typeof conversation.entries>[2], context);
 				if (closed) return;
-				insert(project(page.items));
 				for (const entry of page.items) high = Math.max(high, entry.id);
 				cursor = page.next;
+				insertScanPage(project(page.items), conversationId, cursor, high);
+				if (cursor) {
+					await new Promise<void>((resolve) => setImmediate(resolve));
+					if (closed) return;
+				}
 			} while (cursor);
-			checkpoint.run(conversationId, high);
 		}
 		failures = 0;
+	}
+
+	let runningCatchUp: Promise<void> | undefined;
+	function catchUp(context: Context): Promise<void> {
+		if (closed) return Promise.resolve();
+		runningCatchUp ??= catchUpOnce(context).finally(() => { runningCatchUp = undefined; });
+		return runningCatchUp;
 	}
 
 	type Row = { conversation_id: number; entry_id: number; role: string; at: number; rank: number; snippet: string };
@@ -205,10 +246,12 @@ export function openSessionIndex(harness: Harness, path: string, database?: Data
 		catchUp,
 		async search(query, { limit = 5, excludeThread, now = Date.now() }, context) {
 			await catchUp(context);
+			if (closed) throw new Error("Session index is closed");
 			flush();
 			const terms = queryTerms(query);
 			if (!terms) return { query, match: "none", results: [] };
 			const threads = await listThreads(harness, context);
+			if (closed) throw new Error("Session index is closed");
 			const threadOf = new Map<number, string>();
 			for (const [key, id] of Object.entries(threads)) threadOf.set(id, key);
 			const quoted = terms.map((term) => `"${term}"*`);
@@ -266,7 +309,7 @@ export function openSessionIndex(harness: Harness, path: string, database?: Data
 			pending = [];
 			try { unsubscribe(); } finally {
 				// Finalize retained prepared statements before closing a file-backed index.
-				for (const statement of [insertEntry, insertBody, newest, checkpoint]) statement.finalize();
+				for (const statement of [insertEntry, insertBody, newest, checkpoint, readScanCursor, writeScanCursor, deleteScanCursor]) statement.finalize();
 				db.close();
 			}
 		},

@@ -10,7 +10,7 @@ export type FastTier = { readonly kind: "openai" | "anthropic"; readonly default
 
 export const ANTHROPIC_FAST_BETA = "fast-mode-2026-02-01";
 
-const OPENAI_FAST_MODELS = ["gpt-6-astra", "gpt-6.1-sol", "gpt-6-sol", "gpt-6-luna", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna", "gpt-5.5"];
+const OPENAI_FAST_MODELS = ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6-astra", "gpt-6.1-sol", "gpt-6.1-terra", "gpt-6-sol", "gpt-6-luna", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna", "gpt-5.5"];
 /** Codex `default_service_tier`: fast unless the user turned it off. */
 const CODEX_DEFAULT_FAST = new Set(["gpt-6-sol", "gpt-6-luna"]);
 const ANTHROPIC_FAST_MODELS = ["claude-opus-5-5", "claude-opus-5", "claude-opus-4-8"];

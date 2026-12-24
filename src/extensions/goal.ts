@@ -3,7 +3,7 @@ import { defineDoc, defineExtension, defineTool, section } from "@earendil-works
 import { LinkDoc } from "../core/ask.ts";
 import { clone } from "../core/json.ts";
 import {
-	applyGoalUpdate, correction, type Goal, GoalDoc, type GoalInput, goalInputIssues, type GoalUpdateInput, newGoal, recordHistory, renderGoal,
+	applyGoalUpdate, correction, CRITERION_ID, type Goal, GoalDoc, type GoalInput, goalInputIssues, type GoalUpdateInput, newGoal, recordHistory, renderGoal,
 } from "../core/goal.ts";
 
 export const GOAL_TOOL_NAMES = ["goal_set", "goal_update", "goal_read"] as const;
@@ -18,11 +18,12 @@ const result = (outcome: Outcome) => ({
 });
 
 const GUIDANCE = [
+	"Preserve the user's whole requested scope in the goal. Implementation slices are milestones, not terminal goals; never unilaterally narrow the request. Before declaring completion, compare the objective, criteria and evidence with the whole original request. If authorized actionable work remains, extend the goal and continue automatically without asking whether to continue; stop only for completion, changed course/cancellation, or concrete blockers and permission boundaries.",
 	"GOAL FIRST: when work takes more than one step or ends in a deliverable someone will check (code changes with tests, several files, documents, plans, analyses), call goal_set BEFORE the first other tool call of that work, unless the <goal> section already covers the request. Skip it only for a direct answer, small talk, or one trivial single-step edit.",
 	"Refine the request into an objective plus criteria that each carry one measurable check: numeric (metric, comparator, target, unit, method), binary (observable pass/fail, method) or rubric (2-5 ascending levels, passAt, method). Keep it current with goal_update: mark criteria met with evidence, add assumptions and ask decisions (askId and quote) as they arrive, set achieved only when every criterion is met.",
 	"CLARIFY BY AMBIGUITY UNIT, for every request: target, scope boundary, output form, success criterion, constraints, irreversible or external effects. For each unit, first check the code, history, memory and the <goal> section. When two plausible readings of a unit would produce materially different results and none of those sources settles it, you MUST call ask({to:\"human\", kind:\"clarification\" or \"decision\", question, options}) with 2-4 options best-first, batching independent units into one call round; never pose that question only in prose. Otherwise pick the most defensible reading, record it as an assumption (goal_set assumptions), state it in one line, and proceed.",
-	"NO APPROVALS: never ask the human to approve or confirm a plan, goal or next step. The ask tool is the only way to ask the human anything, and only for a genuine ambiguity.",
-	"The <goal> section is the source of truth for the user's purpose and survives context compaction; re-read it instead of relying on summarized history. In codemode call tools.goal_set, tools.goal_update, tools.goal_read and tools.ask.",
+	"NO REDUNDANT APPROVALS: do not reconfirm an already authorized plan, goal or next step. Use ask for genuine ambiguity and for required authority, acceptance, conflict or external prerequisites; this rule never waives mandatory ask/DAG gates. The ask tool is the only way to ask the human anything.",
+	"The <goal> section is the durable record of the current objective and survives context compaction; re-read it instead of relying on summarized history, but never treat a narrowed goal as overriding the user's original request. In codemode call tools.goal_set, tools.goal_update, tools.goal_read and tools.ask.",
 ].join("\n");
 
 const NO_GOAL = [
@@ -67,7 +68,16 @@ export function goalExtension() {
 				description: "Set this conversation's goal: an objective refined into criteria that each carry one measurable check (numeric, binary or rubric). Replacing an active goal needs expected_revision. The goal is re-shown every request and survives context compaction.",
 				parameters: Type.Object({
 					objective: Type.String(),
-					criteria: Type.Array(Type.Object({ id: Type.String(), statement: Type.String(), check }, { additionalProperties: false })),
+					criteria: Type.Array(Type.Object({
+						id: Type.String({
+							minLength: 1,
+							maxLength: 40,
+							pattern: CRITERION_ID.source,
+							description: "Criterion identifier: lowercase letters, digits and hyphens, at most 40 characters; starts with a letter or digit.",
+						}),
+						statement: Type.String(),
+						check,
+					}, { additionalProperties: false })),
 					scope: Type.Optional(Type.Object({ in: Type.Optional(Type.Array(Type.String())), out: Type.Optional(Type.Array(Type.String())) }, { additionalProperties: false })),
 					assumptions: Type.Optional(Type.Array(Type.String())),
 					decisions: Type.Optional(Type.Array(decision)),

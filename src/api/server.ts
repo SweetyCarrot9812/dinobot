@@ -1,16 +1,18 @@
 import { parseAskChoice } from "../channels/ask-buttons.ts";
 import type { AskChoice } from "../channels/types.ts";
-import { sseStream } from "./sse.ts";
+import { type SseController, sseStream } from "./sse.ts";
 import { exportVisible } from "../core/visible-export.ts";
 import { realpath, stat } from "node:fs/promises";
 import { isAbsolute } from "node:path";
 import { AgentDoc, InboxDoc } from "@earendil-works/pi-durable";
 import type { Context } from "@earendil-works/chord";
+import { withAbortSignal } from "@earendil-works/chord/context";
 import { type ConversationId, type DocumentWatch, watchEvents } from "@earendil-works/pi-durable";
 import { type Commands, type PromptAnswer } from "../commands/index.ts";
 import type { SlashCommand, ThreadModelState } from "../commands/types.ts";
 import type { Bot } from "../core/bot.ts";
-import { acquire, ClaimsDoc, clampTtl, liveClaims, normalizeKey, release } from "../core/claims.ts";
+import { acquire, ClaimsDoc, clampTtl, liveClaims, normalizeKey, overlaps, release } from "../core/claims.ts";
+import { refreshClaimActivityTx } from "../core/claim-activity.ts";
 import { quarantineReport, reconcileQuarantine, type ReconcileRequest } from "../core/claim-reconcile.ts";
 import { RunDoc } from "../core/dag.ts";
 import { activeDagView } from "../core/dag-view.ts";
@@ -24,7 +26,7 @@ import { busyThreads, type DaemonControl, type ShutdownResult } from "../core/da
 import type { RestartResult } from "../core/daemon-restart.ts";
 import { currentThreadModel } from "../core/reasoning.ts";
 import type { ClientSnapshotEvent, DagStatusEvent, QueueStatusEvent, SubagentProgress, SubagentProgressEvent, WorkflowStatusEvent } from "../core/ui-contract.ts";
-import { listThreads } from "../core/threads.ts";
+import { listThreads, setThreadModel } from "../core/threads.ts";
 import { detectFrustration } from "../report/detect.ts";
 import { CONSENT_VERSION } from "../report/consent.ts";
 import { REPORT_CLIENTS, REPORT_TRIGGERS, type ReportClient } from "../report/diagnostics.ts";
@@ -87,6 +89,7 @@ const SHUTDOWN_DELAY_MS = 100;
 export function startClientApi(bot: Bot, port: number, context: Context, commands: Commands, report?: ReportService, control?: DaemonControl, usage?: UsageService): ClientApi {
 	// Without a credential store (tests, embedders) the summary still works and limits list no provider.
 	const usageService = usage ?? createUsageService({ harness: bot.harness, index: bot.index, context });
+	const sessionsStream = createSessionsStream(bot, context);
 	const unknownCommand = (name: string) => Response.json({ error: `unknown command /${name}` }, { status: 404 });
 	const reportDisabled = () => Response.json({ error: "report_disabled" }, { status: 404 });
 	const noControl = () => Response.json({ error: "daemon control is not available on this server" }, { status: 404 });
@@ -106,7 +109,7 @@ export function startClientApi(bot: Bot, port: number, context: Context, command
 				},
 			},
 			"/v1/daemon/restart": {
-				POST: async (request) => {
+				POST: async (request, server) => {
 					if (!control?.startSuccessor) return noControl();
 					const body = await request.json().catch(() => undefined) as { pid?: unknown } | undefined;
 					if (typeof body !== "object" || body === null || !Number.isSafeInteger(body.pid) || (body.pid as number) <= 0) {
@@ -115,6 +118,8 @@ export function startClientApi(bot: Bot, port: number, context: Context, command
 					const reply = (result: RestartResult, status: number) => Response.json(result, { status });
 					if (body.pid !== process.pid) return reply({ status: "refused", error: "pid" }, 409);
 					if (stopping || restarting) return reply({ status: "refused", error: "stopping" }, 409);
+					// Successor preparation has a 60s deadline; keep body reads and other routes bounded normally.
+					server.timeout(request, 75);
 					// Claimed before any await: concurrent requests start at most one successor.
 					restarting = true;
 					let started: Awaited<ReturnType<NonNullable<DaemonControl["startSuccessor"]>>>;
@@ -125,7 +130,9 @@ export function startClientApi(bot: Bot, port: number, context: Context, command
 					if (!started.ok) {
 						return started.error === "supervised"
 							? reply({ status: "refused", error: "supervised", supervisor: started.supervisor }, 409)
-							: reply({ status: "failed", error: "successor", detail: started.detail }, 500);
+							: started.error === "cooldown"
+								? reply({ status: "refused", error: "cooldown", retryAfterMs: started.retryAfterMs }, 409)
+								: reply({ status: "failed", error: "successor", detail: started.detail }, 500);
 					}
 					stopping = true;
 					let busy: string[] = [];
@@ -273,12 +280,27 @@ export function startClientApi(bot: Bot, port: number, context: Context, command
 			},
 			"/v1/threads/:channel/:thread/events": {
 				GET: async (request, server) => {
+					const requestContext = withAbortSignal(request.signal, context);
+					const signal = requestContext.abortSignal;
+					if (!signal) throw new Error("request context is missing its abort signal");
 					server.timeout(request, 0); // long-lived stream: no idle timeout
-					const conversation = await bot.conversation(request.params.channel, request.params.thread, context);
-					return eventStream(bot, conversation.id, context);
+					if (signal.aborted) return new Response(null, { status: 499 });
+					const conversation = await bot.conversation(request.params.channel, request.params.thread, requestContext).catch((error: unknown) => {
+						if (signal.aborted) return undefined;
+						throw error;
+					});
+					if (!conversation || signal.aborted) return new Response(null, { status: 499 });
+					return eventStream(bot, conversation.id, requestContext, signal);
 				},
 			},
 			"/v1/threads/:channel/:thread/model": {
+				POST: async (request) => {
+					const body = await request.json().catch(() => null) as { model?: unknown; thinkingLevel?: unknown } | null;
+					if (typeof body?.model !== "string" || typeof body.thinkingLevel !== "string") return Response.json({ error: "body must be { model: provider/id, thinkingLevel }" }, { status: 400 });
+					const result = await setThreadModel(bot.harness, bot.models, `${request.params.channel}:${request.params.thread}`, body.model, body.thinkingLevel, context, request.signal);
+					const status = result.status === "updated" ? 200 : result.status === "not_found" ? 404 : result.status === "unauthenticated" ? 401 : result.status === "cancelled" ? 409 : result.status.startsWith("invalid_") ? 400 : 409;
+					return Response.json(result, { status });
+				},
 				GET: async (request) => {
 					const state = await currentThreadModel(bot, request.params.channel, request.params.thread, context);
 					return Response.json({ ...state, signedIn: await signedIn(bot.models, state.model), ...modelLimits(bot.models, state.model) } satisfies ThreadModelState);
@@ -323,7 +345,7 @@ export function startClientApi(bot: Bot, port: number, context: Context, command
 			"/v1/sessions/events": {
 				GET: (request, server) => {
 					server.timeout(request, 0);
-					return sessionsStream(bot, context);
+					return sessionsStream();
 				},
 			},
 			"/v1/claims": {
@@ -331,7 +353,12 @@ export function startClientApi(bot: Bot, port: number, context: Context, command
 				POST: async (request) => {
 					const body = parseClaim(await request.json().catch(() => undefined));
 					if (typeof body === "string") return Response.json({ error: body }, { status: 400 });
-					const outcome = await bot.harness.commit(async (tx) => acquire(await tx.doc(ClaimsDoc), body, Date.now()), context);
+					const outcome = await bot.harness.commit(async (tx) => {
+						await refreshClaimActivityTx(tx, body);
+						const state = await tx.doc(ClaimsDoc);
+						const warnings = state.claims.filter(c => c.coordinationEndedAt !== undefined && c.holder !== body.holder && overlaps(c.key, body.key)).map(c => ({ ...c }));
+						return { ...acquire(state, body, Date.now()), ...(warnings.length ? { warnings } : {}) };
+					}, context);
 					return Response.json(outcome, { status: outcome.status === "conflict" ? 409 : 200 });
 				},
 				DELETE: async (request) => {
@@ -390,15 +417,23 @@ export function startClientApi(bot: Bot, port: number, context: Context, command
 			},
 			"/v1/conversations/:id/events": {
 				GET: async (request, server) => {
+					const requestContext = withAbortSignal(request.signal, context);
+					const signal = requestContext.abortSignal;
+					if (!signal) throw new Error("request context is missing its abort signal");
 					const parsed = Number(request.params.id);
 					if (!Number.isSafeInteger(parsed) || parsed <= 0 || String(parsed) !== request.params.id) {
 						return Response.json({ error: "conversation id must be a positive integer" }, { status: 400 });
 					}
+					if (signal.aborted) return new Response(null, { status: 499 });
 					const id = parsed as ConversationId;
-					const conversation = await bot.harness.conversation(id, context);
+					const conversation = await bot.harness.conversation(id, requestContext).catch((error: unknown) => {
+						if (signal.aborted) return undefined;
+						throw error;
+					});
+					if (signal.aborted) return new Response(null, { status: 499 });
 					if (conversation === undefined) return Response.json({ error: `conversation ${parsed} not found` }, { status: 404 });
 					server.timeout(request, 0);
-					return eventStream(bot, id, context);
+					return eventStream(bot, id, requestContext, signal);
 				},
 			},
 		},
@@ -406,8 +441,41 @@ export function startClientApi(bot: Bot, port: number, context: Context, command
 	return { url: server.url, stop: () => server.stop(true) };
 }
 
-async function eventStream(bot: Bot, conversationId: ConversationId, context: Context): Promise<Response> {
-	await bot.harness.commit(async (tx) => { await tx.doc(AgentsDoc, conversationId); await tx.doc(RunDoc, conversationId); await tx.doc(ResearchDoc, conversationId); }, context);
+async function eventStream(bot: Bot, conversationId: ConversationId, context: Context, signal: AbortSignal): Promise<Response> {
+	const acquired: { stop(): Promise<unknown> }[] = [];
+	let stopped = false;
+	const stoppedAcquired: Promise<unknown>[] = [];
+	const stoppedWatches = new WeakSet<object>();
+	let stopStream: (() => void) | undefined;
+	const stopWatch = (watch: { stop(): Promise<unknown> }) => {
+		if (stoppedWatches.has(watch)) return;
+		stoppedWatches.add(watch);
+		stoppedAcquired.push(Promise.resolve().then(() => watch.stop()).catch(() => {}));
+	};
+	const stopAcquired = () => {
+		for (const watch of acquired.splice(0)) stopWatch(watch);
+	};
+	const ABORTED = { aborted: true } as const;
+	const checkActive = () => { if (stopped) throw ABORTED; };
+	const onAbort = () => {
+		stopped = true;
+		signal.removeEventListener("abort", onAbort);
+		stopAcquired();
+		stopStream?.();
+	};
+	const acquire = async <T extends { stop(): Promise<unknown> }>(start: () => Promise<T | undefined>, missing: string): Promise<T> => {
+		checkActive();
+		const watch = await start();
+		if (watch) acquired.push(watch);
+		if (stopped) {
+			stopAcquired();
+			throw ABORTED;
+		}
+		if (!watch) throw new Error(missing);
+		return watch;
+	};
+	signal.addEventListener("abort", onAbort, { once: true });
+	if (signal.aborted) onAbort();
 	/** The shown run as committed now; a watch value only advances when its delivery arrives. */
 	const currentDag = async () => {
 		const [runs, researchState] = await Promise.all([
@@ -421,53 +489,65 @@ async function eventStream(bot: Bot, conversationId: ConversationId, context: Co
 		return { id: research.id, revision: research.revision, status: "compiling" as const,
 			replanBudget: 0, requirements: [], levels: 0, nodes: [], updatedAt: 0, research };
 	};
-	// Every watch acquired so far is stopped when a later setup step fails.
-	const acquired: { stop(): Promise<unknown> }[] = [];
 	const setup = await (async () => {
-		const agents = await bot.harness.watchDoc(AgentsDoc, conversationId, context);
-		if (!agents) throw new Error("Subagent linkage watch is missing");
-		acquired.push(agents);
-		const runs = await bot.harness.watchDoc(RunDoc, conversationId, context);
-		if (!runs) throw new Error("DAG run watch is missing");
-		acquired.push(runs);
-		const research = await bot.harness.watchDoc(ResearchDoc, conversationId, context);
-		if (!research) throw new Error("Research mission watch is missing");
-		acquired.push(research);
+		checkActive();
+		await bot.harness.commit(async (tx) => { await tx.doc(AgentsDoc, conversationId); await tx.doc(RunDoc, conversationId); await tx.doc(ResearchDoc, conversationId); }, context);
+		checkActive();
+		const agents = await acquire(() => bot.harness.watchDoc(AgentsDoc, conversationId, context), "Subagent linkage watch is missing");
+		const runs = await acquire(() => bot.harness.watchDoc(RunDoc, conversationId, context), "DAG run watch is missing");
+		const research = await acquire(() => bot.harness.watchDoc(ResearchDoc, conversationId, context), "Research mission watch is missing");
 		const initialWorkflow = await bot.work.status(conversationId, context);
-		const workflowWatch = await bot.work.watch(conversationId, context);
-		if (!workflowWatch) throw new Error("Workflow watch is missing");
-		acquired.push(workflowWatch);
-		const inbox = await bot.harness.watchDoc(InboxDoc, conversationId, context);
-		if (!inbox) throw new Error("Queued input watch is missing");
-		acquired.push(inbox);
-		const events = await watchEvents(bot.harness, conversationId, context);
-		acquired.push(events);
+		checkActive();
+		const workflowWatch = await acquire(() => bot.work.watch(conversationId, context), "Workflow watch is missing");
+		const inbox = await acquire(() => bot.harness.watchDoc(InboxDoc, conversationId, context), "Queued input watch is missing");
+		const events = await acquire(() => watchEvents(bot.harness, conversationId, context), "Event watch is missing");
 		const initialDag = await currentDag();
+		checkActive();
 		return { agents, runs, research, initialWorkflow, workflowWatch, inbox, events, initialDag };
 	})().catch(async (error: unknown) => {
-		await Promise.allSettled(acquired.map((watch) => watch.stop()));
+		stopped = true;
+		signal.removeEventListener("abort", onAbort);
+		stopAcquired();
+		await Promise.allSettled(stoppedAcquired);
+		if (error === ABORTED || signal.aborted) return undefined;
 		return error instanceof Error ? error : new Error(String(error));
 	});
+	if (!setup) return new Response(null, { status: 499 });
 	if (setup instanceof Error) return Response.json({ error: `event stream setup failed: ${setup.message}` }, { status: 503 });
+	if (stopped) {
+		stopAcquired();
+		await Promise.allSettled(stoppedAcquired);
+		return new Response(null, { status: 499 });
+	}
 	const { agents, runs, research, initialWorkflow, workflowWatch, inbox, events, initialDag } = setup;
 	const progressWatches = new Map<string, DocumentWatch<{ subagent?: SubagentProgress; answer?: string }>>();
 	/** Re-sends each watched child's current progress; a replacement snapshot resets the client's subagent map. */
 	const republish = new Map<string, () => void>();
-	let stopped = false;
 	let syncing = Promise.resolve();
 	let workflowSync = Promise.resolve();
 	/** DAG publications and replacement snapshots run in this one chain, so an older view never follows a newer one. */
 	let dagSync = Promise.resolve();
-	const stop = async () => {
-		if (stopped) return;
+	let abortBody: (() => void) | undefined;
+	let stopTask: Promise<void> | undefined;
+	const stop = (): Promise<void> => {
+		if (stopTask) return stopTask;
 		stopped = true;
-		await Promise.allSettled(acquired.map((watch) => Promise.resolve().then(() => watch.stop())));
-		await Promise.allSettled([syncing, workflowSync, dagSync]);
-		await Promise.allSettled([...progressWatches.values()].map((watch) => Promise.resolve().then(() => watch.stop())));
+		signal.removeEventListener("abort", onAbort);
+		stopAcquired();
+		return stopTask = (async () => {
+			for (const watch of progressWatches.values()) stopWatch(watch);
+			await Promise.allSettled(stoppedAcquired);
+			await Promise.allSettled([syncing, workflowSync, dagSync]);
+			await Promise.allSettled(stoppedAcquired);
+		})();
 	};
+	stopStream = () => { abortBody?.(); void stop(); };
 	const encoder = new TextEncoder();
+	try {
 	const body = sseStream({
 		start(controller) {
+			abortBody = () => controller.error(new DOMException("The event stream request was aborted", "AbortError"));
+			if (stopped) { abortBody(); return; }
 			const send = (event: unknown) => { if (!stopped) controller.enqueue(encoder.encode(`data: ${JSON.stringify(event)}\n\n`)); };
 			let lastWorkflow = JSON.stringify(initialWorkflow);
 			let lastDag = JSON.stringify(initialDag);
@@ -514,8 +594,8 @@ async function eventStream(bot: Bot, conversationId: ConversationId, context: Co
 					if (stopped || progressWatches.has(key)) continue;
 					const watch = await bot.harness.watchDoc(ProgressDoc, conversationId, key, context);
 					if (!watch) throw new Error(`Subagent ${ref.taskId} progress watch is missing`);
+					if (stopped) { stopWatch(watch); return; }
 					progressWatches.set(key, watch);
-					if (stopped) { await watch.stop(); return; }
 					const publish = (value: typeof watch.value) => {
 						if (!stopped && value?.subagent) send({
 							type: "subagent_progress", subagents: [value.subagent],
@@ -523,7 +603,7 @@ async function eventStream(bot: Bot, conversationId: ConversationId, context: Co
 						} satisfies SubagentProgressEvent);
 					};
 					publish(watch.value);
-					if (stopped) { await watch.stop(); return; }
+					if (stopped) return;
 					republish.set(key, () => publish(watch.value));
 					watch.start(async (value) => { publish(value); });
 				}
@@ -545,7 +625,10 @@ async function eventStream(bot: Bot, conversationId: ConversationId, context: Co
 								await controller.drained();
 								for (const replay of republish.values()) replay();
 							});
-						} else send(event);
+						} else {
+							send(event);
+							await controller.drained();
+						}
 					}
 					await syncWorkflow();
 				});
@@ -564,8 +647,12 @@ async function eventStream(bot: Bot, conversationId: ConversationId, context: Co
 			}).catch((error) => { controller.error(error); void stop(); });
 		},
 		cancel: stop,
-	});
+	}, { reconnectOnOverflow: true });
 	return new Response(body, { headers: { "content-type": "text/event-stream", "cache-control": "no-cache" } });
+	} catch (error) {
+		await stop();
+		throw error;
+	}
 }
 
 function commandStream(
@@ -608,46 +695,80 @@ function commandStream(
 const SESSIONS_DEBOUNCE_MS = 250;
 const SESSIONS_REFRESH_MS = 30_000;
 
-/** Recompute on commits, at most every SESSIONS_DEBOUNCE_MS, and on a slow timer so lapsed claims drop out; send only changes. */
-function sessionsStream(bot: Bot, context: Context): Response {
+/** Share one commit watch and one refresh pass per API. A new listener always gets a fresh read. */
+function createSessionsStream(bot: Bot, context: Context): () => Response {
 	const encoder = new TextEncoder();
-	let stopped = false;
+	const listeners = new Map<SseController, string>();
 	let timer: ReturnType<typeof setTimeout> | undefined;
 	let refresh: ReturnType<typeof setInterval> | undefined;
 	let unsubscribe = () => {};
-	const stop = () => {
-		stopped = true;
+	let running = false;
+	let again = false;
+	const remove = (listener: SseController) => {
+		if (!listeners.delete(listener) || listeners.size !== 0) return;
 		unsubscribe();
-		if (timer) clearTimeout(timer);
-		if (refresh) clearInterval(refresh);
+		clearTimeout(timer);
+		timer = undefined;
+		clearInterval(refresh);
+		again = false;
 	};
-	const body = sseStream({
-		start(controller) {
-			let last = "";
-			let running = Promise.resolve();
-			const publish = () => {
+	const compute = async () => {
+		if (!listeners.size) return;
+		if (running) {
+			again = true;
+			return;
+		}
+		running = true;
+		try {
+			do {
+				again = false;
+				// This pass covers all notifications so far. Later commits still take the debounce.
+				clearTimeout(timer);
 				timer = undefined;
-				running = running.then(async () => {
-					if (stopped) return;
+				// Joins during a read request one follow-up. Never send them a pre-join snapshot.
+				const targets = [...listeners.keys()];
+				try {
 					const snapshot = await sessionsSnapshot(bot.harness, bot.index, context);
 					const key = JSON.stringify({ ...snapshot, at: 0 });
-					if (stopped || key === last) return;
-					last = key;
-					controller.enqueue(encoder.encode(`data: ${JSON.stringify({ type: "sessions", ...snapshot })}\n\n`));
-				}).catch((error) => {
-					if (!stopped) controller.error(error);
-					stop();
-				});
-			};
-			unsubscribe = bot.harness.subscribeCommits(() => {
-				if (!stopped && !timer) timer = setTimeout(publish, SESSIONS_DEBOUNCE_MS);
-			});
-			refresh = setInterval(publish, SESSIONS_REFRESH_MS);
-			publish();
-		},
-		cancel: stop,
-	});
-	return new Response(body, { headers: { "content-type": "text/event-stream", "cache-control": "no-cache" } });
+					let frame: Uint8Array | undefined;
+					for (const listener of targets) {
+						if (!listeners.has(listener) || listeners.get(listener) === key) continue;
+						frame ??= encoder.encode(`data: ${JSON.stringify({ type: "sessions", ...snapshot })}\n\n`);
+						// Enqueue can synchronously detach a slow reader on overflow.
+						listeners.set(listener, key);
+						try { listener.enqueue(frame); }
+						catch (error) { listener.error(error); }
+					}
+				} catch (error) {
+					for (const listener of targets) if (listeners.has(listener)) listener.error(error);
+				}
+			} while (again && listeners.size);
+		} finally {
+			running = false;
+		}
+	};
+	return () => {
+		let listener: SseController;
+		const body = sseStream({
+			start(controller) {
+				listener = controller;
+				listeners.set(listener, "");
+				if (listeners.size === 1) {
+					unsubscribe = bot.harness.subscribeCommits(() => {
+						if (timer === undefined) timer = setTimeout(() => {
+							timer = undefined;
+							void compute();
+						}, SESSIONS_DEBOUNCE_MS);
+					});
+					// Expired claims must disappear even when there are no new commits.
+					refresh = setInterval(() => { void compute(); }, SESSIONS_REFRESH_MS);
+				}
+				void compute();
+			},
+			cancel: () => remove(listener),
+		}, { reconnectOnOverflow: true });
+		return new Response(body, { headers: { "content-type": "text/event-stream", "cache-control": "no-cache" } });
+	};
 }
 
 type ClaimBody = { key: string; holder: string; intent: string; ttlMs: number };

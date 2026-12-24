@@ -42,7 +42,7 @@ export class ApiClient {
 	}
 
 	async healthy(): Promise<boolean> {
-		return fetch(new URL("/healthz", this.base)).then(
+		return fetch(new URL("/healthz", this.base), { signal: AbortSignal.timeout(1_000), redirect: "error" }).then(
 			(response) => response.ok,
 			() => false,
 		);

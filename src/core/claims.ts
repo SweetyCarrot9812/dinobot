@@ -13,16 +13,22 @@ import { defineDoc, type Harness } from "@earendil-works/pi-durable";
  *
  * A claim is two independent parts (ADR 0079): the holder's lease (`expiresAt`, ended by TTL or `work_release`) and an
  * effect fence (`quarantined`, set while an effect that may touch the resource is not proven finished). A claim is
- * live while either part holds: live(c) = fenced(c) ∨ expiresAt(c) > now. Ending the lease never drops a fence, and
- * clearing a fence never ends a lease; `unfence` is the single place a fence is cleared.
+ * retained while either part holds, or an executing owner is observed. Native tool/API acquisition checks execution
+ * atomically: ended coordination is non-blocking even when quarantine remains. This is not effect settlement;
+ * `unfence` remains the single place a fence is cleared. Pure lease transitions still honor TTL.
  *
  * Holder identity stays exact (a subagent is `conversation:<id>`, never its parent's thread key), so cleanup and fences
  * only ever touch tokens their owner acquired. A request may name `ancestors`: the holders of the conversations that
  * delegated to the requester. An unfenced ancestor claim does not block it, because the delegating thread asked for the
  * work; a fenced one still does, since an effect behind it is not proven finished. Siblings and every other holder
- * still conflict, so the invariant becomes: no two live claims overlap unless one holder is an ancestor of the other.
+ * still conflict while coordinating work. Historical non-blocking tokens may overlap their successors.
  */
 export type Claim = {
+	/** Historical token: retained for diagnostics/effect provenance, no longer a coordination blocker. */
+	coordinationEndedAt?: number;
+	/** Fresh acquisition checks refresh this observation; executing work is protected even past its TTL. */
+	executionObservedAt?: number;
+	coordinationWarning?: string;
 	/** Unknown tracked effects prevent expiry/release from silently admitting an overlapping writer. */
 	quarantined?: string;
 	key: string;
@@ -80,24 +86,25 @@ export function clampTtl(ttlMs: number | undefined): number {
 
 /** True when `claim` blocks `request`: another holder's overlapping claim that is not an unfenced ancestor's. */
 export function blocks(claim: Claim, request: { key: string; holder: string; ancestors?: readonly string[] }): boolean {
+	if (claim.coordinationEndedAt !== undefined) return false;
 	if (claim.holder === request.holder || !overlaps(claim.key, request.key)) return false;
 	return claim.quarantined !== undefined || !(request.ancestors?.includes(claim.holder) ?? false);
 }
 
 function live(state: Draft<ClaimsState> | ClaimsState, now: number): Claim[] {
-	return state.claims.filter((claim) => claim.quarantined !== undefined || claim.expiresAt > now);
+	return state.claims.filter((claim) => claim.quarantined !== undefined || claim.expiresAt > now || (claim.coordinationEndedAt === undefined && claim.executionObservedAt !== undefined));
 }
 
-/** Acquire or renew `key` for `holder`. Call inside one commit; prunes expired claims as it goes. */
+/** Acquire or renew `key` for `holder`. Ignore expired leases without deleting unassessed owners' history. */
 export function acquire(
 	state: Draft<ClaimsState>,
 	request: ClaimRequest,
 	now: number,
 ): ClaimResult {
-	state.claims = live(state, now);
-	const conflicts = state.claims.filter((claim) => blocks(claim, request));
+	const current = live(state, now);
+	const conflicts = current.filter((claim) => blocks(claim, request));
 	if (conflicts.length > 0) return { status: "conflict", conflicts: conflicts.map((claim) => ({ ...claim })) };
-	const mine = state.claims.find((claim) => claim.holder === request.holder && claim.key === request.key);
+	const mine = current.find((claim) => claim.coordinationEndedAt === undefined && claim.holder === request.holder && claim.key === request.key);
 	if (mine) {
 		mine.expiresAt = now + request.ttlMs;
 		mine.intent = request.intent;
@@ -123,7 +130,7 @@ export function acquire(
  */
 export function release(state: Draft<ClaimsState>, holder: string, key: string | undefined, now: number): Claim[] {
 	const released: Claim[] = [];
-	state.claims = live(state, now).filter((claim) => {
+	state.claims = state.claims.filter((claim) => {
 		const match = claim.holder === holder && (key === undefined || claim.key === key);
 		if (match && claim.quarantined !== undefined) claim.expiresAt = Math.min(claim.expiresAt, now);
 		else if (match) released.push({ ...claim });
@@ -142,7 +149,7 @@ export function unfence(state: Draft<ClaimsState>, token: { key: string; holder:
 	if (!current || current.quarantined === undefined) return undefined;
 	delete current.quarantined;
 	const claim = { ...current };
-	if (current.expiresAt > now) return { outcome: "unfenced", claim };
+	if (current.expiresAt > now || (current.coordinationEndedAt === undefined && current.executionObservedAt !== undefined)) return { outcome: "unfenced", claim };
 	state.claims = state.claims.filter((c) => c !== current);
 	return { outcome: "released", claim };
 }
@@ -152,6 +159,8 @@ export const MAX_CLAIM_WAIT_MS = 45_000;
 export type ClaimRequest = { key: string; holder: string; intent: string; ttlMs: number; ancestors?: readonly string[] };
 export type ClaimToolResult = {
 	text: string; isError: boolean; claims: Claim[];
+	/** Historical overlapping tokens, not active conflicts or proof that their effects settled. */
+	warnings?: Claim[];
 	/** Optional for receipts written before bounded waiting was introduced. */
 	status?: "granted" | "renewed" | "conflict" | "timeout" | "lapsed";
 	deadlineAt?: number;
@@ -162,20 +171,20 @@ export type ClaimWaiting = { status: "waiting"; claims: Claim[]; deadlineAt: num
 
 function conflictText(key: string, conflicts: readonly Claim[], now: number): string {
 	const quarantined = conflicts.some((claim) => claim.quarantined !== undefined)
-		? "\nA quarantined claim does not expire by TTL; dinobot re-checks it automatically on every claim attempt and wait, and releases it as soon as the OS proves its recorded process tree exited. A plugin call interrupted by a daemon crash has no OS evidence and needs the operator's audited abandonment (diagnosis: GET /v1/claims/quarantine)."
+		? "\nCoordination is blocked only while an owner or native process is executing. Historical UNKNOWN provenance is a non-blocking warning, not an effect-settlement receipt (diagnosis: GET /v1/claims/quarantine)."
 		: "";
 	return `Conflict: ${key} overlaps work another thread holds.\n${conflicts.map((claim) => `- ${describeClaim(claim, now)}`).join("\n")}\nDo not duplicate it or blindly retry an unchanged conflict; coordinate with that thread or use bounded wait_ms. Claims are advisory leases, not filesystem locks; no FIFO fairness is promised.${quarantined}`;
 }
 
 /** Earliest instant a TTL expiry can change the conflict. Quarantined claims never expire, so they contribute none. */
 function expiryRetry(conflicts: readonly Claim[]): number | undefined {
-	const expiries = conflicts.filter((claim) => claim.quarantined === undefined).map((claim) => claim.expiresAt);
+	const expiries = conflicts.filter((claim) => claim.quarantined === undefined && claim.executionObservedAt === undefined).map((claim) => claim.expiresAt);
 	return expiries.length ? Math.min(...expiries) : undefined;
 }
 
 /** A fenced blocker can end without any claim change (an orphan exits); re-check it at a bounded interval. */
 function fenceRetry(conflicts: readonly Claim[], now: number): number {
-	return conflicts.some((claim) => claim.quarantined !== undefined) ? now + FENCE_RECHECK_MS : Number.POSITIVE_INFINITY;
+	return conflicts.length ? now + FENCE_RECHECK_MS : Number.POSITIVE_INFINITY;
 }
 
 /**
@@ -197,9 +206,9 @@ export function claimOnce(
 		const prior = JSON.parse(JSON.stringify(receipt.result)) as ClaimToolResult;
 		const granted = prior.claims[0];
 		if (prior.isError || granted === undefined) return prior;
-		const current = live(state, now).filter((claim) => overlaps(claim.key, granted.key));
+		const current = live(state, now).filter((claim) => claim.coordinationEndedAt === undefined && overlaps(claim.key, granted.key));
 		const still = current.find((claim) => claim.holder === granted.holder && claim.key === granted.key && claim.token === granted.token);
-		if (still) return { ...prior, isError: false, claims: [{ ...still }], text: `${prior.text.split(" ")[0]} ${describeClaim(still, now)}` };
+		if (still) return { ...prior, isError: false, claims: [{ ...still }], text: `${prior.text.split(" ")[0]} ${describeClaim(still, now)}${describeWarnings(prior.warnings ?? [], now)}` };
 		return {
 			status: "lapsed",
 			...(receipt.deadlineAt === undefined ? {} : { deadlineAt: receipt.deadlineAt }),
@@ -232,6 +241,11 @@ export function claimOnce(
 	const result: ClaimToolResult = outcome.status === "conflict"
 		? { status: "conflict", isError: true, claims: outcome.conflicts, ...(retryAt === undefined ? {} : { retryAt }), text: conflictText(request.key, outcome.conflicts, now) }
 		: { status: outcome.status, ...(deadlineAt === undefined ? {} : { deadlineAt }), isError: false, claims: [outcome.claim], text: `${outcome.status === "granted" ? "Claimed" : "Renewed"} ${describeClaim(outcome.claim, now)}` };
+	const warnings = state.claims.filter(c => c.coordinationEndedAt !== undefined && c.holder !== request.holder && overlaps(c.key, request.key)).map(c => ({ ...c }));
+	if (warnings.length) {
+		result.warnings = warnings;
+		result.text += describeWarnings(warnings, now);
+	}
 	receipt.result = result;
 	return JSON.parse(JSON.stringify(result)) as ClaimToolResult;
 }
@@ -258,7 +272,12 @@ export async function liveClaims(harness: Harness, context: Context, now = Date.
 
 /** A quarantined claim shows its cause instead of a TTL countdown: expiry does not release it. */
 export function describeClaim(claim: Claim, now: number): string {
+	if (claim.coordinationEndedAt !== undefined) return `${claim.key} historical holder ${claim.holder} (token ${claim.token}, coordination ended; non-blocking${claim.quarantined === undefined ? "" : `; unresolved: ${claim.quarantined}`}${claim.coordinationWarning ? `; ${claim.coordinationWarning}` : ""}): ${claim.intent}`;
 	if (claim.quarantined !== undefined) return `${claim.key} held by ${claim.holder} (token ${claim.token}, quarantined: ${claim.quarantined}; TTL does not release it): ${claim.intent}`;
 	const minutes = Math.max(0, Math.round((claim.expiresAt - now) / 60_000));
 	return `${claim.key} held by ${claim.holder} (token ${claim.token}, ${minutes}m left): ${claim.intent}`;
+}
+
+function describeWarnings(warnings: readonly Claim[], now: number): string {
+	return warnings.length ? "\nNon-blocking history (not an execution or effect-settlement receipt):\n" + warnings.map(c => `- ${describeClaim(c, now)}`).join("\n") : "";
 }

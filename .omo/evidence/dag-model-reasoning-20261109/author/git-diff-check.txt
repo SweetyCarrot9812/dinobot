@@ -1,0 +1,302 @@
+src/core/dag-view.ts:87: trailing whitespace.
++			...(node.route === undefined ? {} : { route: node.route }),
+src/core/dag-view.ts:88: trailing whitespace.
++			...(node.reasoning === undefined ? {} : { reasoning: node.reasoning }),
+src/core/dag-view.ts:89: trailing whitespace.
++			executor: node.kind === "ask" ? "orchestrator" : node.kind === "verify" && node.post?.some((p) => p.kind === "check") ? "check" : "subagent",
+src/core/ui-contract.ts:3: trailing whitespace.
++import type { NodeKind, PlanNode } from "./plan.ts";
+src/core/ui-contract.ts:79: trailing whitespace.
++	/** Plan configuration only, never proof of the provider/model or effort actually used. Omitted/inherit stays unresolved. */
+src/core/ui-contract.ts:80: trailing whitespace.
++	route?: string;
+src/core/ui-contract.ts:81: trailing whitespace.
++	reasoning?: PlanNode["reasoning"];
+src/core/ui-contract.ts:82: trailing whitespace.
++	/** Planned dispatch path, including checks and asks that do not spawn a model. Optional for older servers. */
+src/core/ui-contract.ts:83: trailing whitespace.
++	executor?: "subagent" | "check" | "orchestrator";
+src/tui/panes/dag.ts:313: trailing whitespace.
++/** Configuration, not execution telemetry. Old projections may not identify a pending verifier's executor. */
+src/tui/panes/dag.ts:314: trailing whitespace.
++export function dagModelText(node: DagNodeView, compact = false): string {
+src/tui/panes/dag.ts:315: trailing whitespace.
++	const executor = node.executor ?? (node.kind === "ask" || node.handle === ORCHESTRATOR ? "orchestrator" : node.handle === "check" || node.handle?.startsWith("check:") ? "check" : undefined);
+src/tui/panes/dag.ts:316: trailing whitespace.
++	if (executor === "orchestrator" || executor === "check") return `model/reasoning: n/a (${executor}, no model child)`;
+src/tui/panes/dag.ts:317: trailing whitespace.
++	const route = researchText(node.route ?? "");
+src/tui/panes/dag.ts:318: trailing whitespace.
++	const inherited = route === "" || route === "inherit";
+src/tui/panes/dag.ts:319: trailing whitespace.
++	const model = inherited ? (compact ? "inherit/?" : "inherited (value unknown)") : route;
+src/tui/panes/dag.ts:320: trailing whitespace.
++	const reasoning = node.reasoning === undefined ? (compact ? "inherit/?" : "inherited (value unknown)") : researchText(node.reasoning);
+src/tui/panes/dag.ts:321: trailing whitespace.
++	if (compact) return `plan model: ${fit(model, 28)} · reasoning: ${fit(reasoning, 16)}`;
+src/tui/panes/dag.ts:322: trailing whitespace.
++	return `model (plan): ${model} · reasoning (plan): ${reasoning} · actual execution: unknown`;
+src/tui/panes/dag.ts:323: trailing whitespace.
++}
+src/tui/panes/dag.ts:324: trailing whitespace.
++
+src/tui/panes/dag.ts:383: trailing whitespace.
++		// Keep configured settings ahead of a potentially long title. Old-server rows retain their layout.
+src/tui/panes/dag.ts:384: trailing whitespace.
++		if ((node.executor === "subagent" || node.route !== undefined || node.reasoning !== undefined) && !row.place(dagModelText(node, true), color.gray)) return false;
+test/dag-view.test.ts:47: trailing whitespace.
++test("node model/reasoning projection preserves plan settings across pending and settled states without inventing observations", () => {
+test/dag-view.test.ts:48: trailing whitespace.
++	const plan = randomPlan(1, 3, 0);
+test/dag-view.test.ts:49: trailing whitespace.
++	Object.assign(plan.nodes[0]!, { route: "provider/model", reasoning: "high" });
+test/dag-view.test.ts:50: trailing whitespace.
++	Object.assign(plan.nodes[1]!, { route: "inherit", reasoning: "off" });
+test/dag-view.test.ts:51: trailing whitespace.
++	plan.nodes.push({ id: "ask", kind: "ask", route: "ignored/model", reasoning: "max" });
+test/dag-view.test.ts:52: trailing whitespace.
++	plan.nodes.find((n) => n.id === "v")!.post = [{ kind: "check", id: "suite" }];
+test/dag-view.test.ts:53: trailing whitespace.
++	const run = createRun("model-view", plan, 0);
+test/dag-view.test.ts:54: trailing whitespace.
++	expect(run.status).toBe("running");
+test/dag-view.test.ts:55: trailing whitespace.
++	const pending = dagView(run);
+test/dag-view.test.ts:56: trailing whitespace.
++	expect(pending.nodes.find((n) => n.id === "n0")).toMatchObject({ route: "provider/model", reasoning: "high", executor: "subagent", attempt: 0 });
+test/dag-view.test.ts:57: trailing whitespace.
++	expect(pending.nodes.find((n) => n.id === "n1")).toMatchObject({ route: "inherit", reasoning: "off" });
+test/dag-view.test.ts:58: trailing whitespace.
++	const omitted = pending.nodes.find((n) => n.id === "n2")!;
+test/dag-view.test.ts:59: trailing whitespace.
++	expect(Object.hasOwn(omitted, "route")).toBe(false);
+test/dag-view.test.ts:60: trailing whitespace.
++	expect(Object.hasOwn(omitted, "reasoning")).toBe(false);
+test/dag-view.test.ts:61: trailing whitespace.
++	expect(pending.nodes.find((n) => n.id === "v")?.executor).toBe("check");
+test/dag-view.test.ts:62: trailing whitespace.
++	expect(pending.nodes.find((n) => n.id === "ask")?.executor).toBe("orchestrator");
+test/dag-view.test.ts:63: trailing whitespace.
++	start(run, "n0", "sa-explicit", 1);
+test/dag-view.test.ts:64: trailing whitespace.
++	succeed(run, "n0", "done", 2);
+test/dag-view.test.ts:65: trailing whitespace.
++	expect(dagView(run).nodes.find((n) => n.id === "n0")).toMatchObject({ state: "succeeded", route: "provider/model", reasoning: "high" });
+test/dag-view.test.ts:66: trailing whitespace.
++	expect(plan.nodes[0]?.route).toBe("provider/model");
+test/dag-view.test.ts:67: trailing whitespace.
++});
+test/dag-view.test.ts:68: trailing whitespace.
++
+test/tui-dag-screen.test.ts:2: trailing whitespace.
++import { createRun } from "../src/core/dag.ts";
+test/tui-dag-screen.test.ts:3: trailing whitespace.
++import { dagView } from "../src/core/dag-view.ts";
+test/tui-dag-screen.test.ts:4: trailing whitespace.
++
+test/tui-dag-screen.test.ts:480: trailing whitespace.
++test("projection reaches the pending compact pane and /dag model details without spawning a child", () => {
+test/tui-dag-screen.test.ts:481: trailing whitespace.
++	const { chat } = app();
+test/tui-dag-screen.test.ts:482: trailing whitespace.
++	try {
+test/tui-dag-screen.test.ts:483: trailing whitespace.
++		const run = createRun("projection-screen", { nodes: [
+test/tui-dag-screen.test.ts:484: trailing whitespace.
++			{ id: "author", kind: "delegate", route: "provider/model", reasoning: "high" },
+test/tui-dag-screen.test.ts:485: trailing whitespace.
++			{ id: "review", kind: "verify", covers: ["R"] },
+test/tui-dag-screen.test.ts:486: trailing whitespace.
++		], edges: [["author", "review"]], goal: { requirements: ["R"] } }, 0);
+test/tui-dag-screen.test.ts:487: trailing whitespace.
++		chat.chat.apply(snapshot(dagView(run)));
+test/tui-dag-screen.test.ts:488: trailing whitespace.
++		const rendered = frame(chat.screen, 140, 34).join("\n");
+test/tui-dag-screen.test.ts:489: trailing whitespace.
++		expect(rendered).toContain("plan model: provider/model · reasoning: high");
+test/tui-dag-screen.test.ts:490: trailing whitespace.
++		expect(rendered).toContain("ready");
+test/tui-dag-screen.test.ts:491: trailing whitespace.
++		chat.screen.prompt.onSubmit?.("/dag");
+test/tui-dag-screen.test.ts:492: trailing whitespace.
++		const picker = chat.screen.tui.modal?.component as Picker;
+test/tui-dag-screen.test.ts:493: trailing whitespace.
++		expect(picker.selected?.description).toContain("model (plan): provider/model · reasoning (plan): high");
+test/tui-dag-screen.test.ts:494: trailing whitespace.
++		picker.handleInput("\x04");
+test/tui-dag-screen.test.ts:495: trailing whitespace.
++		expect(chat.chat.data.blocks.at(-1)).toMatchObject({ kind: "notice", text: "node author\nmodel (plan): provider/model · reasoning (plan): high · actual execution: unknown" });
+test/tui-dag-screen.test.ts:496: trailing whitespace.
++	} finally {
+test/tui-dag-screen.test.ts:497: trailing whitespace.
++		chat.screen.tui.modal?.component.cancel();
+test/tui-dag-screen.test.ts:498: trailing whitespace.
++		chat.screen.stop();
+test/tui-dag-screen.test.ts:499: trailing whitespace.
++	}
+test/tui-dag-screen.test.ts:500: trailing whitespace.
++});
+test/tui-dag-screen.test.ts:501: trailing whitespace.
++
+test/tui-dag-screen.test.ts:502: trailing whitespace.
++test("/dag exposes full planned model and reasoning with Ctrl+D before a conversation exists and refreshes configuration", () => {
+test/tui-dag-screen.test.ts:503: trailing whitespace.
++	const { chat } = app();
+test/tui-dag-screen.test.ts:504: trailing whitespace.
++	try {
+test/tui-dag-screen.test.ts:505: trailing whitespace.
++		const configured = dag();
+test/tui-dag-screen.test.ts:506: trailing whitespace.
++		const route = "provider/" + "very-long-model-name-".repeat(12);
+test/tui-dag-screen.test.ts:507: trailing whitespace.
++		Object.assign(configured.nodes[0]!, { route, reasoning: "high", executor: "subagent", state: "pending" });
+test/tui-dag-screen.test.ts:508: trailing whitespace.
++		Object.assign(configured.nodes[2]!, { executor: "check", route: "not-used/model" });
+test/tui-dag-screen.test.ts:509: trailing whitespace.
++		chat.chat.apply({ type: "dag_status", dag: configured });
+test/tui-dag-screen.test.ts:510: trailing whitespace.
++		chat.screen.prompt.onSubmit?.("/dag");
+test/tui-dag-screen.test.ts:511: trailing whitespace.
++		let picker = chat.screen.tui.modal?.component as Picker;
+test/tui-dag-screen.test.ts:512: trailing whitespace.
++		expect(picker.selected?.description).toContain(route);
+test/tui-dag-screen.test.ts:513: trailing whitespace.
++		expect(picker.selected?.description).toContain("reasoning (plan): high");
+test/tui-dag-screen.test.ts:514: trailing whitespace.
++		expect(picker["options"][2]?.description).toContain("n/a (check, no model child)");
+test/tui-dag-screen.test.ts:515: trailing whitespace.
++		for (const width of [60, 80, 140]) {
+test/tui-dag-screen.test.ts:516: trailing whitespace.
++			const rows = picker.render(width);
+test/tui-dag-screen.test.ts:517: trailing whitespace.
++			for (const row of rows) expect(visibleWidth(row)).toBeLessThanOrEqual(width);
+test/tui-dag-screen.test.ts:518: trailing whitespace.
++		}
+test/tui-dag-screen.test.ts:519: trailing whitespace.
++		picker.handleInput("\x04");
+test/tui-dag-screen.test.ts:520: trailing whitespace.
++		expect(chat.screen.tui.modal).toBeUndefined();
+test/tui-dag-screen.test.ts:521: trailing whitespace.
++		expect(chat.screen.inTakeover).toBe(false);
+test/tui-dag-screen.test.ts:522: trailing whitespace.
++		expect(chat.chat.data.blocks.at(-1)).toMatchObject({ kind: "notice", text: `node survey\nmodel (plan): ${route} · reasoning (plan): high · actual execution: unknown` });
+test/tui-dag-screen.test.ts:523: trailing whitespace.
++		chat.screen.prompt.onSubmit?.("/dag");
+test/tui-dag-screen.test.ts:524: trailing whitespace.
++		picker = chat.screen.tui.modal?.component as Picker;
+test/tui-dag-screen.test.ts:525: trailing whitespace.
++		const next = structuredClone(configured);
+test/tui-dag-screen.test.ts:526: trailing whitespace.
++		Object.assign(next.nodes[0]!, { route: "new-provider/new-model\x1b]2;bad\x07\u202e", reasoning: "off" });
+test/tui-dag-screen.test.ts:527: trailing whitespace.
++		chat.chat.apply({ type: "dag_status", dag: next });
+test/tui-dag-screen.test.ts:528: trailing whitespace.
++		expect(picker.selected?.description).toContain("model (plan): new-provider/new-model");
+test/tui-dag-screen.test.ts:529: trailing whitespace.
++		expect(picker.selected?.description).toContain("reasoning (plan): off");
+test/tui-dag-screen.test.ts:530: trailing whitespace.
++		expect(picker.selected?.description).not.toMatch(/[\x00-\x1f\x7f-\x9f\u202a-\u202e]/);
+test/tui-dag-screen.test.ts:531: trailing whitespace.
++		picker.handleInput("\x04");
+test/tui-dag-screen.test.ts:532: trailing whitespace.
++		expect(chat.chat.data.blocks.at(-1)).toMatchObject({ kind: "notice", text: "node survey\nmodel (plan): new-provider/new-model · reasoning (plan): off · actual execution: unknown" });
+test/tui-dag-screen.test.ts:533: trailing whitespace.
++	} finally {
+test/tui-dag-screen.test.ts:534: trailing whitespace.
++		chat.screen.tui.modal?.component.cancel();
+test/tui-dag-screen.test.ts:535: trailing whitespace.
++		chat.screen.stop();
+test/tui-dag-screen.test.ts:536: trailing whitespace.
++	}
+test/tui-dag-screen.test.ts:537: trailing whitespace.
++});
+test/tui-dag-screen.test.ts:538: trailing whitespace.
++
+test/tui-dag-screen.test.ts:557: trailing whitespace.
++		expect(picker["options"][0]?.description).toBe("act · model (plan): inherited (value unknown) · reasoning (plan): inherited (value unknown) · actual execution: unknown · attempt 0/3 · found 3 modules");
+test/tui-dag-screen.test.ts:558: trailing whitespace.
++		expect(picker["options"][2]?.description).toBe("verify · model (plan): inherited (value unknown) · reasoning (plan): inherited (value unknown) · actual execution: unknown · attempt 0/3 · <- bot running, survey done");
+test/tui-dag.test.ts:6: trailing whitespace.
++import { type DagDisplayState, type DagLive, DagPane, dagBudget, dagLines, dagTitle, dagModelText, displayState, type FoldItem, foldRows, researchSummary } from "../src/tui/panes/dag.ts";
+test/tui-dag.test.ts:10: trailing whitespace.
++test("DAG model labels distinguish planned settings, unresolved inheritance and non-model executors", () => {
+test/tui-dag.test.ts:11: trailing whitespace.
++	for (const state of ["pending", "running", "succeeded"] as const) {
+test/tui-dag.test.ts:12: trailing whitespace.
++		const explicit = node({ id: "author", route: "provider/model", reasoning: "high", state });
+test/tui-dag.test.ts:13: trailing whitespace.
++		expect(dagModelText(explicit)).toBe("model (plan): provider/model · reasoning (plan): high · actual execution: unknown");
+test/tui-dag.test.ts:14: trailing whitespace.
++	}
+test/tui-dag.test.ts:15: trailing whitespace.
++	expect(dagModelText(node({ id: "off", reasoning: "off" }))).toContain("reasoning (plan): off");
+test/tui-dag.test.ts:16: trailing whitespace.
++	for (const route of [undefined, "inherit", ""] as const) {
+test/tui-dag.test.ts:17: trailing whitespace.
++		const inherited = node({ id: "inherited", ...(route === undefined ? {} : { route }) });
+test/tui-dag.test.ts:18: trailing whitespace.
++		expect(dagModelText(inherited)).toBe("model (plan): inherited (value unknown) · reasoning (plan): inherited (value unknown) · actual execution: unknown");
+test/tui-dag.test.ts:19: trailing whitespace.
++	}
+test/tui-dag.test.ts:20: trailing whitespace.
++	for (const executor of ["check", "orchestrator"] as const) {
+test/tui-dag.test.ts:21: trailing whitespace.
++		const nonModel = node({ id: executor, executor, route: "ignored/model", reasoning: "max" });
+test/tui-dag.test.ts:22: trailing whitespace.
++		expect(dagModelText(nonModel)).toBe(`model/reasoning: n/a (${executor}, no model child)`);
+test/tui-dag.test.ts:23: trailing whitespace.
++	}
+test/tui-dag.test.ts:24: trailing whitespace.
++	expect(dagModelText(node({ id: "ask", kind: "ask" }))).toContain("n/a (orchestrator");
+test/tui-dag.test.ts:25: trailing whitespace.
++	expect(dagModelText(node({ id: "check", kind: "verify", handle: "check:suite" }))).toContain("n/a (check");
+test/tui-dag.test.ts:26: trailing whitespace.
++});
+test/tui-dag.test.ts:27: trailing whitespace.
++
+test/tui-dag.test.ts:28: trailing whitespace.
++test("compact model settings survive long titles, render before dispatch and stay width-bounded and terminal-safe", () => {
+test/tui-dag.test.ts:29: trailing whitespace.
++	const explicit = node({ id: "author", kind: "delegate", executor: "subagent", route: "provider/model", reasoning: "high", title: "a".repeat(200) });
+test/tui-dag.test.ts:30: trailing whitespace.
++	const inherited = node({ id: "inherit", executor: "subagent" });
+test/tui-dag.test.ts:31: trailing whitespace.
++	const fixture = view("running", [explicit, inherited]);
+test/tui-dag.test.ts:32: trailing whitespace.
++	const wide = dagLines(fixture, 140, 3, live()).map(plain);
+test/tui-dag.test.ts:33: trailing whitespace.
++	expect(wide[1]).toContain("plan model: provider/model · reasoning: high");
+test/tui-dag.test.ts:34: trailing whitespace.
++	expect(wide[1]).toContain("pending");
+test/tui-dag.test.ts:35: trailing whitespace.
++	expect(wide[2]).toContain("plan model: inherit/? · reasoning: inherit/?");
+test/tui-dag.test.ts:36: trailing whitespace.
++	const hostile = node({ id: "unsafe", executor: "subagent", route: "provider/\x1b]2;title\x07\x1b[31m模".repeat(20) + "\n\x00\x08\u202e", reasoning: "off" });
+test/tui-dag.test.ts:37: trailing whitespace.
++	const cleanText = dagModelText(hostile);
+test/tui-dag.test.ts:38: trailing whitespace.
++	expect(cleanText).not.toMatch(/[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/);
+test/tui-dag.test.ts:39: trailing whitespace.
++	for (let width = 4; width <= 180; width++) {
+test/tui-dag.test.ts:40: trailing whitespace.
++		const lines = dagLines(view("running", [explicit, inherited, hostile]), width, 3, live());
+test/tui-dag.test.ts:41: trailing whitespace.
++		expect(lines).toHaveLength(4);
+test/tui-dag.test.ts:42: trailing whitespace.
++		for (const line of lines) {
+test/tui-dag.test.ts:43: trailing whitespace.
++			expect(visibleWidth(line)).toBe(width);
+test/tui-dag.test.ts:44: trailing whitespace.
++			expect(stripTerminalSequences(line)).not.toMatch(/[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/);
+test/tui-dag.test.ts:45: trailing whitespace.
++		}
+test/tui-dag.test.ts:46: trailing whitespace.
++	}
+test/tui-dag.test.ts:47: trailing whitespace.
++});
+test/tui-dag.test.ts:48: trailing whitespace.
++
+
+STDERR
+
+EXIT 2

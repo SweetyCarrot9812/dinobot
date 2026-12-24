@@ -1,11 +1,12 @@
 import { describe, expect, test } from "bun:test";
 import { type ChildProcess, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdir, mkdtemp, readdir, realpath, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { daemonRestartDependencies, restartDaemonAfterUpdate } from "../src/cli/update-restart.ts";
+import { HANDOFF_ENV } from "../src/core/daemon-restart.ts";
 import { acquireDaemonLock, DaemonLockError } from "../src/core/daemon-lock.ts";
 import packageJson from "../package.json" with { type: "json" };
 
@@ -166,6 +167,64 @@ async function expectHealthy(port: number) {
 	expect(await response.text()).toBe("ok");
 }
 
+test("an ordinary serve contender does not launch its MCP process", async () => {
+	await withFixture(async ({ root, dataDir, config, run, serve }) => {
+		const holderScript = join(root, "hold.ts");
+		await writeFile(holderScript, [
+			`import { acquireDaemonLock } from ${JSON.stringify(lockModule)};`,
+			`const lock = acquireDaemonLock(${JSON.stringify(dataDir)});`,
+			"console.log('held');",
+			"process.on('SIGTERM', () => { lock.release(); process.exit(0); });",
+			"setInterval(() => {}, 1_000);",
+		].join("\n"));
+		const holder = run([holderScript]);
+		await holder.waitFor("held");
+		expect(() => acquireDaemonLock(dataDir)).toThrow(DaemonLockError);
+
+		const marker = join(root, "mcp-started");
+		const server = join(root, "mcp.ts");
+		await writeFile(server, [
+			'import { writeFileSync } from "node:fs";',
+			`writeFileSync(${JSON.stringify(marker)}, "started");`,
+		].join("\n"));
+		const contender = await config("contender");
+		// JSON is valid YAML and keeps the synthetic child executable and paths literal.
+		const raw = Bun.YAML.parse(contender.text) as Record<string, unknown>;
+		raw.plugins = { mcp: { servers: { fixture: { command: process.execPath, args: [server] } } } };
+		await writeFile(contender.path, JSON.stringify(raw));
+
+		const refused = serve(contender.path);
+		const refusedStatus = await refused.exit(START_MS);
+		expect(await Bun.file(marker).exists(), refused.output()).toBe(false);
+		expect(refusedStatus, refused.output()).toEqual({ code: 75, signal: null });
+		expect(refused.output()).toContain("already running");
+
+		const setup = run([entrypoint, "setup", "--config", contender.path]);
+		expect((await setup.exit(START_MS)).code).toBe(2);
+		expect(setup.output()).toContain("needs an interactive terminal");
+		expect(await Bun.file(marker).exists()).toBe(false);
+
+		// A coordinated successor must still preflight required plugins before announcing readiness.
+		const readyPath = join(root, "successor.ready");
+		const successor = serve(contender.path, { [HANDOFF_ENV]: readyPath });
+		expect((await successor.exit(START_MS)).code).toBe(1);
+		expect(successor.output()).toContain("plugins.mcp");
+		expect(await readFile(marker, "utf8")).toBe("started");
+		expect(await Bun.file(readyPath).exists()).toBe(false);
+		expect(() => acquireDaemonLock(dataDir)).toThrow(DaemonLockError);
+		await rm(marker);
+
+		holder.signal("SIGKILL");
+		await holder.exit();
+		const owner = serve(contender.path);
+		expect((await owner.exit(START_MS)).code).toBe(1);
+		expect(await readFile(marker, "utf8")).toBe("started");
+		expect(owner.output()).toContain("plugins.mcp");
+		// A failed startup closes its own lock, allowing a future daemon to start.
+		acquireDaemonLock(dataDir).release();
+	});
+}, 60_000);
+
 describe.skipIf(process.platform === "win32")("daemon lock", () => {
 	test("another process holding the lock refuses acquisition until it dies, even by SIGKILL", async () => {
 		await withFixture(async ({ root, dataDir, run }) => {
@@ -199,7 +258,7 @@ describe.skipIf(process.platform === "win32")("daemon lock", () => {
 			const first = serve(a.path);
 			await first.ready();
 			const second = serve(b.path);
-			expect(await second.exit(START_MS)).toEqual({ code: 1, signal: null });
+			expect(await second.exit(START_MS)).toEqual({ code: 75, signal: null });
 			expect(second.output()).toContain("already running");
 			expect(second.output()).toContain(`dinobot: another dinobot daemon is already running for ${dataDir}`);
 			expect(second.output()).not.toContain("dinobot up:");

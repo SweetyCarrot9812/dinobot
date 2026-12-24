@@ -22,7 +22,7 @@ export function applyPorts(client: ApiClient, dataDir: string): ApplyPorts {
 		alive,
 		spawn: async (manifestPath) => {
 			const child = await spawnDaemon(manifestPath, dataDir);
-			return { pid: child.pid, exited: () => child.exitCode !== null || child.signalCode !== null };
+			return { pid: child.pid, exited: () => child.exitCode !== null || child.signalCode !== null, exitCode: () => child.exitCode };
 		},
 		kill: (pid, signal) => process.kill(pid, signal),
 		logTail: () => daemonLogTail(dataDir),

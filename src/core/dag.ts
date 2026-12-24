@@ -237,7 +237,7 @@ function instantiate(run: RunState, id: string, result: string): { error: string
 	const made: PlanNode[] = parsed.map((inst, k) => {
 		const reads = inst.reads ?? t.reads;
 		const writes = inst.writes ?? t.writes;
-		const base = { id: `${id}/${k}`, origin: id, description: inst.description, ...(t.cost !== undefined ? { cost: t.cost } : {}), ...(node.route ? { route: node.route } : {}) };
+		const base = { id: `${id}/${k}`, origin: id, description: inst.description, ...(t.cost !== undefined ? { cost: t.cost } : {}), ...(node.route ? { route: node.route } : {}), ...(node.reasoning !== undefined ? { reasoning: node.reasoning } : {}) };
 		return inst.expand
 			? { ...base, kind: "expand" as const, ...(reads ? { reads } : {}), spawn: { template: { ...t, ...(reads ? { reads } : {}), ...(writes ? { writes } : {}) }, max: spawn.max, depth: depth - 1 } }
 			: { ...base, kind: t.kind, ...(reads ? { reads } : {}), ...(writes ? { writes } : {}) };

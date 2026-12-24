@@ -34,7 +34,7 @@ export const GoalDoc = defineDoc<GoalState>({
 });
 
 export const GOAL_LIMITS = { objective: 2000, criteria: 12, text: 500, list: 20, decisions: 50, history: 20, render: 6000 } as const;
-const CRITERION_ID = /^[a-z0-9][a-z0-9-]{0,39}$/;
+export const CRITERION_ID = /^[a-z0-9][a-z0-9-]{0,39}$/;
 const COMPARATORS = ["<", "<=", "=", ">=", ">"] as const;
 
 export const CHECK_EXAMPLES = [

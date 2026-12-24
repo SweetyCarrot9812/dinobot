@@ -11,8 +11,8 @@ import { resolveModel } from "../src/extensions/subagents.ts";
 const bots: Bot[] = [];
 afterEach(async () => { for (const bot of bots.splice(0)) await bot.close(context); });
 
-const planWith = (route?: string): JsonObject => ({
-	nodes: [{ id: "v", kind: "verify", covers: ["R"], ...(route === undefined ? {} : { route }) }],
+const planWith = (route?: string, reasoning?: string): JsonObject => ({
+	nodes: [{ id: "v", kind: "verify", covers: ["R"], ...(route === undefined ? {} : { route }), ...(reasoning === undefined ? {} : { reasoning }) }],
 	edges: [],
 	goal: { requirements: ["R"] },
 });
@@ -93,4 +93,40 @@ test("dag_run without a route keeps inheriting the orchestrator model", async ()
 	const { resultText, runCount } = await runPlan("no-route", planWith());
 	expect(resultText).not.toContain("plan rejected");
 	expect(runCount).toBe(1);
+});
+
+test("dag_run rejects a reasoning level the resolved child model does not support", async () => {
+	// The fixture model is not reasoning-capable (supported: off).
+	const { resultText, runCount } = await runPlan("bad-reasoning", planWith(undefined, "high"));
+	expect(resultText).toContain("plan rejected");
+	expect(resultText).toContain('reasoning "high" is not supported by faux/fixture');
+	expect(runCount).toBe(0);
+});
+
+test("dag_run rejects an invalid reasoning enum at the schema boundary", async () => {
+	const { resultText, runCount } = await runPlan("enum-reasoning", planWith(undefined, "extreme"));
+	// The tool schema itself refuses non-enum values before plan admission runs.
+	expect(resultText).toContain("Validation failed");
+	expect(runCount).toBe(0);
+});
+
+test("dag_run accepts an explicit reasoning level a reasoning-capable model serves", async () => {
+	const faux = fauxProvider({ provider: "faux", models: [{ id: "fixture", reasoning: true }] });
+	let resultText = "";
+	// `reasoning: true` with no thinkingLevelMap serves minimal..high; xhigh/max need an explicit map (SWE-2 semantics).
+	const plan = planWith(undefined, "high");
+	faux.setResponses([
+		() => fauxAssistantMessage(fauxToolCall("dag_run", { plan }), { stopReason: "toolUse" }),
+		(transcript) => { resultText = toolResultText(transcript.messages); return fauxAssistantMessage("done"); },
+	]);
+	const models = createModels();
+	models.setProvider(faux.provider);
+	const bot = await openBot({ storage: new MemoryStorage(), models, defaultModel: { provider: "faux", modelId: "fixture" }, toolMode: "direct", plugins: [], settings: { retry: { enabled: false } } }, context);
+	bots.push(bot);
+	const conversation = await bot.conversation("test", "good-reasoning", context);
+	await (await conversation.submit({ type: "input", content: "start" }, context)).wait(context);
+	const doc = await bot.harness.snapshot(RunDoc, conversation.id, context);
+	expect(resultText).not.toContain("plan rejected");
+	expect(doc?.runs).toHaveLength(1);
+	expect(doc?.runs[0]!.plan.nodes[0]!.reasoning).toBe("high");
 });

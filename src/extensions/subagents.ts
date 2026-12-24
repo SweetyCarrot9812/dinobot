@@ -1,6 +1,6 @@
 import type { Context } from "@earendil-works/chord";
 import { BACKGROUND_CONTEXT, withCancel } from "@earendil-works/chord/context";
-import { Type, type JsonObject, type Message, type Tool } from "@earendil-works/pi-ai";
+import { Type, type JsonObject, type Message, type ModelThinkingLevel, type Models, type Tool } from "@earendil-works/pi-ai";
 import {
 	configure, ConversationBusy, type ConversationId, defineDoc, defineDocFamily, defineExtension, defineTask, defineTool, type DocumentReader, GenerationTask, hook,
 	type Harness, InboxDoc, LiveDoc, type Tx, type InboxState, type ModelRef, ProviderDoc, type ToolRegistration, type SnapshotEvent, type Submission, type SubmissionRecord, type TaskId, type ToolExecutionApi, watchEvents,
@@ -14,6 +14,8 @@ import {
 	KILL_TASK_TOOL, TASK_MESSAGE_TOOL, TASK_OUTPUT_TOOL, TASK_TOOL, type SubagentProgress, type TaskDetails, type WorkflowStatus,
 } from "../core/ui-contract.ts";
 import { withConversationAdmission } from "../core/queue.ts";
+import { childReasoning } from "../core/reasoning.ts";
+import { HEAD_DELEGATION_POLICY } from "../core/delegation-policy.ts";
 import { WorkDoc, type WorkService } from "../core/verification.ts";
 import { ANSWER_TOOL } from "./ask.ts";
 
@@ -83,8 +85,8 @@ export const MissionSpawnDoc = defineDocFamily<{ ref?: AgentRef; binding?: Missi
 	kind: "dinobot.subagent.mission", version: 1, family: true, scope: "conversation",
 	history: "latest", fork: "initial", initial: () => ({}),
 });
-export type SpawnApi = Pick<ToolExecutionApi, "agent" | "commit" | "conversationId" | "taskId"> & { callId?: string };
-export type SpawnInput = { description: string; prompt: string; subagentType?: string; background: boolean; model?: string; /** Idempotency key within the calling tool task. */ key?: string; hostProfile?: SubagentHostProfile; mission?: MissionSpawnBinding; /** Set by the DAG dispatcher; mission spawns are research-owned. */ owner?: "dag" };
+export type SpawnApi = Pick<ToolExecutionApi, "agent" | "commit" | "conversationId" | "taskId"> & { callId?: string; /** Model catalog for support validation of `SpawnInput.reasoning`; the DAG dispatcher supplies it. */ models?: Models };
+export type SpawnInput = { description: string; prompt: string; subagentType?: string; background: boolean; model?: string; /** HEAD-chosen reasoning level for this child; omitted keeps the orchestrator's level. */ reasoning?: ModelThinkingLevel; /** Idempotency key within the calling tool task. */ key?: string; hostProfile?: SubagentHostProfile; mission?: MissionSpawnBinding; /** Set by the DAG dispatcher; mission spawns are research-owned. */ owner?: "dag" };
 export type SubagentSpawner = { spawn(input: SpawnInput, api: SpawnApi, context: Context): Promise<AgentRef>; cancel(ref: AgentRef): Promise<void> };
 /** `delivered`: the terminal answer was already returned to this conversation by task or task_output. */
 export const ProgressDoc = defineDocFamily<{ subagent?: SubagentProgress; answer?: string; delivered?: boolean }, null>({
@@ -583,6 +585,8 @@ export function subagentsExtension(getHarness: () => Harness, work: WorkService,
 		}
 		const agent = await api.agent(context);
 		const model = resolveModel(input.model ?? definition?.model ?? "inherit", agent.model);
+		// Enum-validate before any child side effect; `api.models` adds a model-support check when the caller can supply the catalog.
+		const thinkingLevel = input.reasoning === undefined ? agent.thinkingLevel : childReasoning(api.models, model ?? agent.model, input.reasoning);
 		const tools = profile?.tools ?? definition?.tools;
 		const allowed = tools === undefined ? undefined : new Set(tools);
 		if (profile?.registrations) {
@@ -610,7 +614,7 @@ export function subagentsExtension(getHarness: () => Harness, work: WorkService,
 				await tx.doc(AsksDoc, api.conversationId);
 				Object.assign(await tx.doc(LinkDoc, child.id), { parent: api.conversationId, runnerId: String(runnerId), taskId: `sa-${child.id}` });
 				await configure(tx, child.id, {
-					...(model ? { model } : {}), thinkingLevel: agent.thinkingLevel,
+					...(model ? { model } : {}), thinkingLevel,
 					extensions: input.mission
 						? agent.extensions.filter(extension => extension.tools?.some(tool => childTools.some(child => child.name === tool.name)))
 						: agent.extensions,
@@ -851,20 +855,21 @@ export function subagentsExtension(getHarness: () => Harness, work: WorkService,
 		tools: [
 			defineTool({
 				name: TASK_TOOL,
-				description: `Delegate one task to an independent subagent. Call task several times in one turn for parallel work. Foreground calls return the final answer; run_in_background=true returns a taskId to collect with task_output. explore receives read-only research instructions.\n\nAvailable subagents:\n${available}`,
+				description: `Delegate one task to an independent subagent. Call task several times in one turn for parallel work. Foreground calls return the final answer; run_in_background=true returns a taskId to collect with task_output. explore receives read-only research instructions.\n\n${HEAD_DELEGATION_POLICY}\n\nAvailable subagents:\n${available}`,
 				parameters: Type.Object({
 					description: Type.String({ minLength: 1 }), prompt: Type.String({ minLength: 1 }),
 					subagent_type: Type.Optional(Type.String()),
 					run_in_background: Type.Optional(Type.Boolean()),
 					model: Type.Optional(Type.String()),
+					reasoning: Type.Optional(Type.Union(["off", "minimal", "low", "medium", "high", "xhigh", "max"].map((level) => Type.Literal(level)), { description: "Reasoning level for this child only. Choose it yourself per task; for devin/swe-2 the supported choices are medium, high, max. Omit to inherit your own level; the provider clamps a level the child model cannot serve to its nearest supported one." })),
 				}),
 				replay: "safe", executionMode: "parallel",
-				execute: async ({ description, prompt, subagent_type = "general-purpose", run_in_background = false, model: requestedModel }, api, context) => {
+				execute: async ({ description, prompt, subagent_type = "general-purpose", run_in_background = false, model: requestedModel, reasoning }, api, context) => {
 					const definition = definitions.get(subagent_type);
 					if (!definition && subagent_type !== "general-purpose" && subagent_type !== "explore") {
 						return { isError: true, content: [{ type: "text", text: `Unknown subagent type "${subagent_type}". Available: ${["general-purpose", "explore", ...definitions.keys()].join(", ")}` }] };
 					}
-					const ref = await spawn({ description, prompt, subagentType: subagent_type, background: run_in_background, ...(requestedModel ? { model: requestedModel } : {}) }, api, context);
+					const ref = await spawn({ description, prompt, subagentType: subagent_type, background: run_in_background, ...(requestedModel ? { model: requestedModel } : {}), ...(reasoning !== undefined ? { reasoning } : {}) }, api, context);
 					if (run_in_background) {
 						const state = await readProgress(api, ref, context);
 						return { content: [{ type: "text", text: `Started ${ref.taskId}. Use task_output to collect its answer.` }], details: { subagent: state.subagent } };

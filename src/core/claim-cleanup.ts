@@ -1,5 +1,6 @@
 import { defineDoc, type ConversationId, type Cursor, type TaskId, type Tx } from "@earendil-works/pi-durable";
 import { ClaimsDoc, NATIVE_QUARANTINE_REASONS, unfence, type Claim } from "./claims.ts";
+import { refreshClaimActivityTx } from "./claim-activity.ts";
 import { WorkDoc, WorkspaceCoordDoc } from "./verification.ts";
 import { type NodeRun } from "./dag.ts";
 import { claimHolderTx } from "./threads.ts";
@@ -14,8 +15,43 @@ import type { NativeProcessEvent } from "@earendil-works/pi-durable/env";
  * receipt backed by OS quiescence evidence (claim-reconcile.ts); it never rewrites the recorded process events. */
 export type NativeReconciliation = { at: number; actor: string; note: string; evidence: { nonce: string; evidence: string }[] };
 export type NativeAbandonment = { at: number; actor: string; note: string; snapshot: string; acceptance: string; waived: string[] };
-export type NativeCall = { taskId: string; kind: string; tokens: Claim[]; acquiredTokens?: Claim[]; processes?: { [K in keyof NativeProcessEvent]: NativeProcessEvent[K] }[]; phase: "unknown" | "settled" | "reconciled" | "abandoned"; reconciled?: NativeReconciliation; abandoned?: NativeAbandonment };
-export const NativeProvenanceDoc = defineDoc<{ calls: NativeCall[] }>({ kind: "dinobot.native-provenance", version: 1, scope: "conversation", history: "latest", fork: "initial", initial: () => ({ calls: [] }) });
+export type NativeTokenSnapshot = Pick<Claim, "key" | "holder" | "token"> & { quarantined?: string };
+export type NativeCall = { taskId: string; kind: string; tokens: NativeTokenSnapshot[]; acquiredTokens?: NativeTokenSnapshot[]; acquiredTokenCount?: number; processes?: { [K in keyof NativeProcessEvent]: NativeProcessEvent[K] }[]; phase: "unknown" | "settled" | "reconciled" | "abandoned"; reconciled?: NativeReconciliation; abandoned?: NativeAbandonment };
+const verboseSnapshotFields = new Set(["coordinationEndedAt", "executionObservedAt", "coordinationWarning", "intent", "acquiredAt", "expiresAt"]);
+function narrowTokenSnapshot(value: unknown): NativeTokenSnapshot {
+ if (value === null || typeof value !== "object" || Array.isArray(value)) return value as NativeTokenSnapshot;
+ const token = value as Record<string, unknown>;
+ if (typeof token.key !== "string" || typeof token.holder !== "string" || !Number.isFinite(token.token)) return value as NativeTokenSnapshot;
+ const snapshot: Record<string, unknown> = { key: token.key, holder: token.holder, token: token.token };
+ if (token.quarantined !== undefined) snapshot.quarantined = token.quarantined;
+ for (const [key, field] of Object.entries(token)) if (!verboseSnapshotFields.has(key) && !(key in snapshot)) snapshot[key] = field;
+ return snapshot as NativeTokenSnapshot;
+}
+const tokenSnapshot = (claim: NativeTokenSnapshot): NativeTokenSnapshot => narrowTokenSnapshot(claim);
+const sameSnapshotValue = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
+function migrateNativeCall(value: unknown): NativeCall {
+ if (value === null || typeof value !== "object" || Array.isArray(value)) return value as NativeCall;
+ const call = { ...(value as Record<string, unknown>) } as NativeCall & Record<string, unknown>;
+ const tokens = Array.isArray(call.tokens) ? call.tokens.map(narrowTokenSnapshot) : call.tokens;
+ call.tokens = tokens as NativeTokenSnapshot[];
+ if (!Array.isArray(call.acquiredTokens)) return call;
+ const acquired = call.acquiredTokens.map(narrowTokenSnapshot);
+ if (Array.isArray(tokens) && acquired.every((token, index) => index < tokens.length && sameSnapshotValue(token, tokens[index]))) {
+  call.acquiredTokenCount = acquired.length;
+  delete call.acquiredTokens;
+ } else call.acquiredTokens = acquired;
+ return call;
+}
+export function nativeAcquiredTokens(call: NativeCall): NativeTokenSnapshot[] {
+ return [...(call.acquiredTokenCount === undefined ? [] : call.tokens.slice(0, call.acquiredTokenCount)), ...(call.acquiredTokens ?? [])];
+}
+export const NativeProvenanceDoc = defineDoc<{ calls: NativeCall[] }>({
+ kind: "dinobot.native-provenance", version: 2, scope: "conversation", history: "latest", fork: "initial", initial: () => ({ calls: [] }),
+ migrate: (value, fromVersion) => {
+  if (fromVersion !== 1) throw new Error(`Unsupported dinobot.native-provenance version ${fromVersion}`);
+  return { ...value, calls: Array.isArray(value.calls) ? value.calls.map(migrateNativeCall) : value.calls } as { calls: NativeCall[] };
+ },
+});
 type NativeProcessApi = Pick<ToolExecutionApi, "taskId" | "conversationId" | "env" | "commit">;
 export async function admitUnknownNativeCall(api: NativeProcessApi, context: Context, kind: string): Promise<void> {
  await api.commit(async tx => {
@@ -24,8 +60,8 @@ export async function admitUnknownNativeCall(api: NativeProcessApi, context: Con
   if (doc.calls.some(c => c.taskId === taskId && c.kind === kind)) return;
   const holder = await claimHolderTx(tx, api.conversationId);
   const claims = await tx.doc(ClaimsDoc);
-  const tokens = claims.claims.filter(c => c.holder === holder).map(c => ({ ...c }));
-  doc.calls.push({ taskId, kind, tokens, acquiredTokens: tokens.map(t => ({ ...t })), phase: "unknown" });
+  const tokens = claims.claims.filter(c => c.holder === holder).map(tokenSnapshot);
+  doc.calls.push({ taskId, kind, tokens, acquiredTokenCount: tokens.length, phase: "unknown" });
   // The first quarantine cause wins: a native call must not relabel, say, an unresolved managed effect as merely native.
   for (const claim of claims.claims) if (!claim.quarantined && tokens.some(t => t.key === claim.key && t.holder === claim.holder && t.token === claim.token)) claim.quarantined = "UNKNOWN native " + kind + " provenance";
   const coord = await tx.doc(WorkspaceCoordDoc);
@@ -45,7 +81,7 @@ export async function settleExternalCall(api: NativeProcessApi, kind: string): P
   if (!call || call.phase !== "unknown") return;
   call.phase = "settled";
   const holder = await claimHolderTx(tx, api.conversationId);
-  await unfenceSettledTx(tx, [...call.tokens, ...(call.acquiredTokens ?? [])].filter(t => t.holder === holder), Date.now(), { conversationId: api.conversationId, taskId: call.taskId, kind: call.kind });
+  await unfenceSettledTx(tx, [...call.tokens, ...nativeAcquiredTokens(call)].filter(t => t.holder === holder), Date.now(), { conversationId: api.conversationId, taskId: call.taskId, kind: call.kind });
   const coord = await tx.doc(WorkspaceCoordDoc);
   coord.leases = coord.leases.filter(l => l.id !== "native:" + api.taskId + ":" + kind);
  }, BACKGROUND_CONTEXT);
@@ -83,7 +119,7 @@ async function recordNativeProcessEvent(api: NativeProcessApi, event: unknown): 
   call.phase = "settled";
   const holder = await claimHolderTx(tx, api.conversationId);
   // Settlement ends this call's fence, not the holder's lease: the claim stays held until work_release or TTL.
-  await unfenceSettledTx(tx, [...call.tokens, ...(call.acquiredTokens ?? [])].filter(t => t.holder === holder), Date.now(), { conversationId: api.conversationId, taskId: call.taskId, kind: call.kind });
+  await unfenceSettledTx(tx, [...call.tokens, ...nativeAcquiredTokens(call)].filter(t => t.holder === holder), Date.now(), { conversationId: api.conversationId, taskId: call.taskId, kind: call.kind });
   const coord = await tx.doc(WorkspaceCoordDoc);
   coord.leases = coord.leases.filter(l => l.id !== "native:" + api.taskId + ":process");
  }, BACKGROUND_CONTEXT);
@@ -95,25 +131,61 @@ const sameToken = (a: Pick<Claim, "key" | "holder" | "token">, b: Pick<Claim, "k
  * is not native, or when any recorded snapshot shows an earlier non-native cause. Parallel calls of one holder therefore
  * end the fence exactly when the last of them settles, whichever order they admit or settle in.
  */
-export async function unfenceSettledTx(tx: Tx, candidates: readonly Claim[], now: number, settling?: { conversationId: ConversationId; taskId: string; kind: string }): Promise<void> {
- const unresolved: Claim[] = []; const snapshots: Claim[] = [];
+export async function unfenceSettledTx(tx: Tx, candidates: readonly Pick<Claim, "key" | "holder" | "token">[], now: number, settling?: { conversationId: ConversationId; taskId: string; kind: string }): Promise<void> {
+ if (candidates.length === 0) return;
+ const clearable = settling ? [...NATIVE_QUARANTINE_REASONS, "UNKNOWN native " + settling.kind + " provenance"] : NATIVE_QUARANTINE_REASONS;
+ type Blockers = { unknown: boolean; priorCause: boolean };
+ const byToken = new Map<number, Map<string, Map<string, Blockers>>>();
+ // Keep only call-level views for fallback. Damaged persisted references must retain the old short-circuit and throw order.
+ type Group = { tokens: NativeTokenSnapshot[]; acquired: NativeTokenSnapshot[]; unknown: boolean };
+ const history: Group[] = [];
+ const isIdentity = (value: Pick<Claim, "key" | "holder" | "token"> | null | undefined): value is Pick<Claim, "key" | "holder" | "token"> =>
+  value != null && typeof value.key === "string" && typeof value.holder === "string" && Number.isFinite(value.token);
+ let legacy = !candidates.every(isIdentity);
+ if (!legacy) for (const candidate of candidates) {
+  let keys = byToken.get(candidate.token);
+  if (!keys) byToken.set(candidate.token, keys = new Map());
+  let holders = keys.get(candidate.key);
+  if (!holders) keys.set(candidate.key, holders = new Map());
+  if (!holders.has(candidate.holder)) holders.set(candidate.holder, { unknown: false, priorCause: false });
+ }
+ const examine = (reference: NativeTokenSnapshot, unknown: boolean) => {
+  if (legacy) return;
+  if (reference == null || typeof reference !== "object" || !Number.isFinite(reference.token)) { legacy = true; return; }
+  const keys = byToken.get(reference.token);
+  if (!keys) return; // With a valid candidate, a different token cannot match, regardless of key or holder.
+  if (typeof reference.key !== "string" || typeof reference.holder !== "string") { legacy = true; return; }
+  const flags = keys.get(reference.key)?.get(reference.holder);
+  if (!flags) return;
+  if (unknown) flags.unknown = true;
+  if (reference.quarantined !== undefined && !clearable.includes(reference.quarantined)) flags.priorCause = true;
+ };
  let cursor: Cursor | undefined;
  do { const page = await tx.scanConversations({}, 128, cursor);
   for (const conversation of page.items) for (const prior of (await tx.doc(NativeProvenanceDoc, conversation.id)).calls) {
-   snapshots.push(...prior.tokens, ...(prior.acquiredTokens ?? []));
    const self = settling !== undefined && conversation.id === settling.conversationId && prior.taskId === settling.taskId && prior.kind === settling.kind;
-   if (prior.phase === "unknown" && !self) unresolved.push(...prior.tokens);
+   const group = { tokens: prior.tokens, acquired: nativeAcquiredTokens(prior), unknown: prior.phase === "unknown" && !self };
+   history.push(group);
+   for (const ref of group.tokens) examine(ref, group.unknown);
+   for (const ref of group.acquired) examine(ref, false);
   }
   cursor = page.next;
  } while (cursor);
  const claims = await tx.doc(ClaimsDoc);
- // The settling call's own cause ("UNKNOWN native <kind> provenance") is clearable too; for a process it is already native.
- const clearable = settling ? [...NATIVE_QUARANTINE_REASONS, "UNKNOWN native " + settling.kind + " provenance"] : NATIVE_QUARANTINE_REASONS;
+ const unresolved: NativeTokenSnapshot[] = [], snapshots: NativeTokenSnapshot[] = [];
+ if (legacy) {
+  for (const group of history) {
+   snapshots.push(...group.tokens, ...group.acquired);
+   if (group.unknown) unresolved.push(...group.tokens);
+  }
+ }
  for (const token of candidates) {
-  if (unresolved.some(t => sameToken(t, token))) continue;
+  const flags = legacy ? undefined : byToken.get(token.token)!.get(token.key)!.get(token.holder)!;
+  if (flags ? flags.unknown : unresolved.some(t => sameToken(t, token))) continue;
   const current = claims.claims.find(c => sameToken(c, token));
   if (!current || current.quarantined === undefined || !clearable.includes(current.quarantined)) continue;
-  if (snapshots.some(s => sameToken(s, token) && s.quarantined !== undefined && !clearable.includes(s.quarantined))) continue;
+  if (flags ? flags.priorCause : snapshots.some(s => sameToken(s, token) && s.quarantined !== undefined && !clearable.includes(s.quarantined))) continue;
+  await refreshClaimActivityTx(tx, { key: token.key }, undefined, now);
   unfence(claims, token, now);
  }
 }
@@ -128,7 +200,7 @@ export async function trackOwnerClaimsTx(tx:Tx,id:ConversationId,claims:readonly
   const state=await tx.doc(ClaimsDoc);
   for(const claim of state.claims)if(claim.holder===holder && claims.some(c=>c.token===claim.token)){
    if(!claim.quarantined)claim.quarantined="UNKNOWN prior native provenance";
-   for(const call of provenance.calls)if(!call.tokens.some(t=>t.token===claim.token))call.tokens.push({...claim});
+   for(const call of provenance.calls)if(!call.tokens.some(t=>t.token===claim.token))call.tokens.push(tokenSnapshot(claim));
   }
  }
  if(!binding)return;

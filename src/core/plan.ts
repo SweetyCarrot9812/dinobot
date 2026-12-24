@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import type { ModelThinkingLevel } from "@earendil-works/pi-ai";
 
 /**
  * Agent-authored plan IR and its compiler (ADR 0030).
@@ -33,6 +34,8 @@ export type PlanNode = {
 	/** Relative cost weight for the critical path; default 1. */
 	cost?: number;
 	route?: string;
+	/** HEAD-chosen reasoning level for the spawned child; omitted keeps the orchestrator's level. */
+	reasoning?: ModelThinkingLevel;
 	repair?: { predecessorId: string; maxRepairs: number };
 	/**
 	 * expand nodes only: a statically checked spawn template. The node runs read-only and answers how many instances of
@@ -444,6 +447,9 @@ export function nodeKey(node: PlanNode, parentKeys: readonly string[], factIds: 
 		covers: [...(node.covers ?? [])].sort(),
 		irreversible: node.irreversible ?? false,
 		route: node.route ?? null,
+		// Omitted reasoning serializes identically to the legacy key so unchanged nodes keep their
+		// old keys on replan; an explicit level changes exactly that node and its descendants.
+		...(node.reasoning !== undefined ? { reasoning: node.reasoning } : {}),
 		// Only spawning nodes and instances add fields, so keys of plans without spawn are unchanged.
 		...(node.spawn ? { spawn: node.spawn } : {}),
 		...(node.origin !== undefined ? { origin: node.origin } : {}),

@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import type { Context } from "@earendil-works/chord";
-import { Type, type Models } from "@earendil-works/pi-ai";
+import { Type, type Models, type ModelThinkingLevel } from "@earendil-works/pi-ai";
+import { getSupportedThinkingLevels } from "@earendil-works/pi-ai/models";
 import { type ConversationId, defineExtension, defineTool, LiveDoc, section, type ToolExecutionApi } from "@earendil-works/pi-durable";
 import { AUTHORITY_DEFAULT, type AskRecord, AsksDoc, askId, describeAsk, expireAsks, HUMAN_DEADLINE_MS, openAsksFrom, resolveAsk } from "../core/ask.ts";
 import {
@@ -9,6 +10,7 @@ import {
 } from "../core/dag.ts";
 import { dagAnswerScope, dagDisplayInputs, selectAnswerDag, terminalDag } from "../core/dag-scope.ts";
 import { dagPrompt } from "../core/dag-verification.ts";
+import { HEAD_DELEGATION_POLICY } from "../core/delegation-policy.ts";
 import { MAX_PLAN_NODES, type Plan, type PlanNode, SPAWN_MAX_DEPTH, SPAWN_MAX_FANOUT } from "../core/plan.ts";
 import { WorkDoc, syncGoalHeadTx, assertGoalAdmissionTx, type WorkService } from "../core/verification.ts";
 import { clone } from "../core/json.ts";
@@ -21,6 +23,7 @@ export const DAG_STATUS_TOOL = "dag_status";
 const text = (value: string, isError = false) => ({ isError, content: [{ type: "text" as const, text: value }] });
 const ownedError = "Research-owned run: use research_status or research_cancel; only the mission controller may advance it.";
 
+const reasoningLevel = Type.Union(["off", "minimal", "low", "medium", "high", "xhigh", "max"].map((level) => Type.Literal(level)), { description: "Reasoning level for this node's spawned child only. Pick it per task; for devin/swe-2 the supported choices are medium, high, max. Omit to inherit the orchestrator's level." });
 const predicate = Type.Union([
 	Type.Object({ kind: Type.Literal("file"), path: Type.String({ minLength: 1 }), hash: Type.Optional(Type.String()) }, { additionalProperties: false }),
 	Type.Object({ kind: Type.Literal("check"), id: Type.String({ minLength: 1 }) }, { additionalProperties: false }),
@@ -37,6 +40,7 @@ const planSchema = Type.Object({
 		covers: Type.Optional(Type.Array(Type.String({ minLength: 1 }))), irreversible: Type.Optional(Type.Boolean()),
 		repair: Type.Optional(Type.Object({ predecessorId: Type.String({ minLength: 1 }), maxRepairs: Type.Integer({ minimum: 0, maximum: 2 }) }, { additionalProperties: false })),
 		cost: Type.Optional(Type.Number({ minimum: 0 })), route: Type.Optional(Type.String({ description: "Subagent model: provider/modelId, a bare modelId (orchestrator's provider) or inherit; omit to inherit the orchestrator's model at dispatch. Unknown models are rejected; accepted routes are pinned to provider/modelId at admission." })),
+		reasoning: Type.Optional(reasoningLevel),
 		spawn: Type.Optional(Type.Object({
 			template: Type.Object({
 				kind: Type.Union([Type.Literal("act"), Type.Literal("delegate")]),
@@ -83,19 +87,45 @@ async function markSeen(api: DagApi, run: RunState | undefined, context: Context
  */
 async function normalizeRoutes(plan: Plan, api: ToolExecutionApi, models: Models, context: Context): Promise<{ problems: string[]; plan: Plan }> {
 	const routed = plan.nodes.filter((node) => typeof node.route === "string" && node.route !== "");
-	if (routed.length === 0) return { problems: [], plan };
+	const reasoned = plan.nodes.filter((node) => node.reasoning !== undefined);
+	if (routed.length === 0 && reasoned.length === 0) return { problems: [], plan };
 	const parent = (await api.agent(context)).model;
 	const problems: string[] = [];
 	const pinned = new Map<string, string>();
-	for (const node of routed) {
-		const route = node.route!;
-		let ref;
+	/** Model the node's spawned child will actually run under at admission: its route, else the inherited orchestrator model. */
+	const childModel = (node: PlanNode) => {
+		const target = typeof node.route === "string" && node.route !== "" ? node.route : "inherit";
 		try {
-			ref = resolveModel(route, parent);
+			const ref = resolveModel(target, parent);
+			return { target, ref };
 		} catch (error) {
-			problems.push(`node "${node.id}": route "${route}": ${error instanceof Error ? error.message : String(error)}`);
+			problems.push(`node "${node.id}": route "${target}": ${error instanceof Error ? error.message : String(error)}`);
+			return { target, ref: undefined };
+		}
+	};
+	const checked = new Set<string>();
+	for (const node of reasoned) {
+		if (checked.has(node.id)) continue;
+		checked.add(node.id);
+		const { ref } = childModel(node);
+		const label = `node "${node.id}"`;
+		if (ref === undefined) {
+			problems.push(`${label}: reasoning inherits the orchestrator model, but none is configured`);
 			continue;
 		}
+		const model = models.getModel(ref.provider, ref.modelId);
+		if (!model) {
+			problems.push(`${label}: reasoning targets ${ref.provider}/${ref.modelId}, which is not a configured model`);
+			continue;
+		}
+		const supported = getSupportedThinkingLevels(model);
+		if (!supported.includes(node.reasoning!)) {
+			problems.push(`${label}: reasoning "${node.reasoning}" is not supported by ${ref.provider}/${ref.modelId} (supported: ${supported.join(", ")})`);
+		}
+	}
+	for (const node of routed) {
+		const route = node.route!;
+		const { ref } = childModel(node);
 		if (ref === undefined) {
 			problems.push(`node "${node.id}": route "${route}" inherits the orchestrator model, but none is configured`);
 			continue;
@@ -452,6 +482,8 @@ export function dagExtension(work: WorkService, spawner: { current?: SubagentSpa
 			return [
 				"DAG orchestration (ADR 0030): use DAG for multi-step work. dag_run compiles a finite plan (acyclic, closure, coverage, Bernstein race freedom, verify dominance, certifying dominance, pre-effect verification, producer order, authority). dag_step settles children and dispatches ready nodes as subagents or registered work checks. Answer open asks then step again. Research-owned runs are controlled only through research_status/research_cancel, never generic DAG mutations.",
 				"A requirement is certified by any passing verify node that covers it, so give every effect (writes or irreversible) a requirement that only verify nodes after it cover, put a verify node that reads each upstream write between it and any irreversible node, and declare post req:<id> on the node that establishes a requirement (its verifiers must run after it). An ask node opens an ask record when dispatched: with irreversible descendants it is a human authority ask (relay it, then answer approve or deny with the human's quote); otherwise it is your own decision (answer it yourself). Step again after answering.",
+				"Every node may set a per-child reasoning level (off/minimal/low/medium/high/xhigh/max) next to route: judge the node's difficulty and choose explicitly — for devin/swe-2 children the supported choices are medium, high and max. Omit it to keep the orchestrator's level; an unsupported or invalid level fails plan admission before any child spawns.",
+				HEAD_DELEGATION_POLICY,
 				"For complex or long-running work, decompose as finely as practical into small independently verifiable units, each with explicit scope, dependencies and completion criteria. Separate implementation act/delegate nodes from read-only verify nodes for each meaningful unit; connect implementation -> verification -> dependent work so consumers use verified results. Do not defer all validation to one final mega-step; retain final integration verification as well. Avoid meaningless overfragmentation and obey finite node limits (at most 256 nodes per plan).",
 				`When the number of parallel parts is only known at run time, give an expand node a spawn template {template:{kind, reads, writes}, max, depth}: it plans read-only, the host spawns 1..max instances (at most ${SPAWN_MAX_FANOUT} each, depth ${SPAWN_MAX_DEPTH}, ${MAX_PLAN_NODES} nodes per run) inside the template's reads/writes between it and its children and re-checks the whole plan; the compiler checks the envelope first, so the expand node's children must include a verify that reads the template's writes. Each expansion appears as one bounded receipt line.`,
 				"Contracts use file/check/fact/node/req predicates; natural language belongs in description. Declare reads/writes scopes. Irreversible actions need an ask ancestor. Replan with dag_run({plan, run_id}) only by extending the goal within the finite budget.",
@@ -560,7 +592,7 @@ export function dagExtension(work: WorkService, spawner: { current?: SubagentSpa
 							return;
 						}
 						if (!spawner.current) throw new Error("subagent spawner is unavailable");
-						await spawner.current.spawn({ description: `${runId}:${id}`, prompt, subagentType: node.kind === "verify" || node.spawn ? "explore" : "general-purpose", background: true, owner: "dag", ...(node.route ? { model: node.route } : {}), key: `${runId}:${id}:${current.nodes[id]!.key}:${current.nodes[id]!.runs + 1}:${current.nodes[id]!.generation ?? 0}:${current.revision}` }, { ...api, commit: (change, c) => api.commit(async tx => {
+						await spawner.current.spawn({ description: `${runId}:${id}`, prompt, subagentType: node.kind === "verify" || node.spawn ? "explore" : "general-purpose", background: true, owner: "dag", ...(node.route ? { model: node.route } : {}), ...(node.reasoning !== undefined ? { reasoning: node.reasoning } : {}), key: `${runId}:${id}:${current.nodes[id]!.key}:${current.nodes[id]!.runs + 1}:${current.nodes[id]!.generation ?? 0}:${current.revision}` }, { ...api, models, commit: (change, c) => api.commit(async tx => {
 							const r = (await tx.doc(RunDoc, api.conversationId)).runs.find(x => x.id === runId)!;
 							await assertDagGoalTx(tx,api.conversationId,r);
                             if (!frontier(r).includes(id) || r.nodes[id]!.key !== current.nodes[id]!.key) {

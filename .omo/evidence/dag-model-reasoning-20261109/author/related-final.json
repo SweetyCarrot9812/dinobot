@@ -1,0 +1,26 @@
+{
+  "mode": "extra",
+  "cwd": "C:\\Users\\tkand\\AppData\\Local\\Packages\\OpenAI.Codex_2p2nqsd0c76g0\\LocalCache\\Local\\dinobot\\source",
+  "command": [
+    "C:\\Users\\tkand\\AppData\\Local\\Packages\\OpenAI.Codex_2p2nqsd0c76g0\\LocalCache\\Local\\dinobot\\runtime\\bun-windows-x64-baseline\\bun.exe",
+    "test",
+    "test/tui-slash.test.ts",
+    "test/tui-picker.test.ts",
+    "test/tui-state.test.ts"
+  ],
+  "start": "2026-11-09T04:38:28.436102+00:00",
+  "memory": {
+    "at": "2026-11-09T04:38:28.436139+00:00",
+    "loadPercent": 73,
+    "totalBytes": 33834049536,
+    "availableBytes": 8858075136,
+    "usedPercent": 73.8190513477411
+  },
+  "runtime": "C:\\Users\\tkand\\AppData\\Local\\Packages\\OpenAI.Codex_2p2nqsd0c76g0\\LocalCache\\Local\\dinobot\\runtime\\bun-windows-x64-baseline\\bun.exe",
+  "runtimeSha256": "15277c59ccd6c6c20f8dc9716c2b59c1776320d606b6a8658f70be8799519ca4",
+  "runtimeVersion": "1.4.2",
+  "exit": 0,
+  "seconds": 0.5674551999982214,
+  "end": "2026-11-09T04:38:29.166212+00:00",
+  "changedInputs": []
+}

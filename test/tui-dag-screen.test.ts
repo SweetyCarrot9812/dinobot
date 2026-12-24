@@ -1,4 +1,7 @@
 import { expect, test } from "bun:test";
+import { createRun } from "../src/core/dag.ts";
+import { dagView } from "../src/core/dag-view.ts";
+
 import { stripTerminalSequences, visibleWidth } from "@earendil-works/pi-tui";
 import { renderLayoutFrame } from "../node_modules/@earendil-works/pi-tui/dist/layout.js";
 import { createHarness, MemoryTerminal } from "../script/bench/tui-render.ts";
@@ -474,6 +477,65 @@ test("A8 takeover: the child's DAG run shows above the frame, a child without on
 	}
 });
 
+test("projection reaches the pending compact pane and /dag model details without spawning a child", () => {
+	const { chat } = app();
+	try {
+		const run = createRun("projection-screen", { nodes: [
+			{ id: "author", kind: "delegate", route: "provider/model", reasoning: "high" },
+			{ id: "review", kind: "verify", covers: ["R"] },
+		], edges: [["author", "review"]], goal: { requirements: ["R"] } }, 0);
+		chat.chat.apply(snapshot(dagView(run)));
+		const rendered = frame(chat.screen, 140, 34).join("\n");
+		expect(rendered).toContain("plan model: provider/model · reasoning: high");
+		expect(rendered).toContain("ready");
+		chat.screen.prompt.onSubmit?.("/dag");
+		const picker = chat.screen.tui.modal?.component as Picker;
+		expect(picker.selected?.description).toContain("model (plan): provider/model · reasoning (plan): high");
+		picker.handleInput("\x04");
+		expect(chat.chat.data.blocks.at(-1)).toMatchObject({ kind: "notice", text: "node author\nmodel (plan): provider/model · reasoning (plan): high · actual execution: unknown" });
+	} finally {
+		chat.screen.tui.modal?.component.cancel();
+		chat.screen.stop();
+	}
+});
+
+test("/dag exposes full planned model and reasoning with Ctrl+D before a conversation exists and refreshes configuration", () => {
+	const { chat } = app();
+	try {
+		const configured = dag();
+		const route = "provider/" + "very-long-model-name-".repeat(12);
+		Object.assign(configured.nodes[0]!, { route, reasoning: "high", executor: "subagent", state: "pending" });
+		Object.assign(configured.nodes[2]!, { executor: "check", route: "not-used/model" });
+		chat.chat.apply({ type: "dag_status", dag: configured });
+		chat.screen.prompt.onSubmit?.("/dag");
+		let picker = chat.screen.tui.modal?.component as Picker;
+		expect(picker.selected?.description).toContain(route);
+		expect(picker.selected?.description).toContain("reasoning (plan): high");
+		expect(picker["options"][2]?.description).toContain("n/a (check, no model child)");
+		for (const width of [60, 80, 140]) {
+			const rows = picker.render(width);
+			for (const row of rows) expect(visibleWidth(row)).toBeLessThanOrEqual(width);
+		}
+		picker.handleInput("\x04");
+		expect(chat.screen.tui.modal).toBeUndefined();
+		expect(chat.screen.inTakeover).toBe(false);
+		expect(chat.chat.data.blocks.at(-1)).toMatchObject({ kind: "notice", text: `node survey\nmodel (plan): ${route} · reasoning (plan): high · actual execution: unknown` });
+		chat.screen.prompt.onSubmit?.("/dag");
+		picker = chat.screen.tui.modal?.component as Picker;
+		const next = structuredClone(configured);
+		Object.assign(next.nodes[0]!, { route: "new-provider/new-model\x1b]2;bad\x07\u202e", reasoning: "off" });
+		chat.chat.apply({ type: "dag_status", dag: next });
+		expect(picker.selected?.description).toContain("model (plan): new-provider/new-model");
+		expect(picker.selected?.description).toContain("reasoning (plan): off");
+		expect(picker.selected?.description).not.toMatch(/[\x00-\x1f\x7f-\x9f\u202a-\u202e]/);
+		picker.handleInput("\x04");
+		expect(chat.chat.data.blocks.at(-1)).toMatchObject({ kind: "notice", text: "node survey\nmodel (plan): new-provider/new-model · reasoning (plan): off · actual execution: unknown" });
+	} finally {
+		chat.screen.tui.modal?.component.cancel();
+		chat.screen.stop();
+	}
+});
+
 test("/dag lists nodes by wave, follows live updates, opens a bound node's conversation and notices the rest", () => {
 	const { chat, terminal, opened } = app();
 	try {
@@ -492,8 +554,8 @@ test("/dag lists nodes by wave, follows live updates, opens a bound node's conve
 			["Wave 2", "running · bot · Wire the bot"],
 			["Wave 3", "pending · check · Run the suite"],
 		]);
-		expect(picker["options"][0]?.description).toBe("act · attempt 0/3 · found 3 modules");
-		expect(picker["options"][2]?.description).toBe("verify · attempt 0/3 · <- bot running, survey done");
+		expect(picker["options"][0]?.description).toBe("act · model (plan): inherited (value unknown) · reasoning (plan): inherited (value unknown) · actual execution: unknown · attempt 0/3 · found 3 modules");
+		expect(picker["options"][2]?.description).toBe("verify · model (plan): inherited (value unknown) · reasoning (plan): inherited (value unknown) · actual execution: unknown · attempt 0/3 · <- bot running, survey done");
 		const rendered = picker.render(80).map(plain).join("\n");
 		expect(rendered).toContain("Wave 1");
 		expect(rendered).toContain("Wave 3");

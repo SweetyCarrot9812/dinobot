@@ -6,7 +6,9 @@ import { fauxAssistantMessage, fauxProvider, fauxToolCall, type FauxResponseFact
 import { MemoryStorage } from "@earendil-works/pi-durable";
 import { type Bot, openBot } from "../src/core/bot.ts";
 import { GoalDoc } from "../src/core/goal.ts";
-import { GOAL_CONTINUATION_LIMIT, GOAL_CONTINUATION_PREFIX } from "../src/extensions/liveness.ts";
+import { LinkDoc } from "../src/core/ask.ts";
+import { GOAL_CONTINUATION_LIMIT, GOAL_CONTINUATION_PREFIX, GOAL_REVIEW_PREFIX as REVIEW_PREFIX, LivenessDoc } from "../src/extensions/liveness.ts";
+import { TodoDoc } from "../src/extensions/todo.ts";
 import { WAKE_PREFIX } from "../src/extensions/subagents.ts";
 
 /**
@@ -24,26 +26,28 @@ const goal = { objective: "Ship the fixture feature", criteria: [{ id: "shipped"
 type Mode = "finish" | "spin" | "talk" | "block";
 
 type Route = (user: string, results: number, t: Parameters<FauxResponseFactory>[0]) => Awaited<ReturnType<FauxResponseFactory>> | undefined | Promise<Awaited<ReturnType<FauxResponseFactory>> | undefined>;
-async function setup(route: Route) {
+async function setup(route: Route, toolMode: "direct" | "codemode-only" = "direct") {
 	const faux = fauxProvider({ provider: "faux", models: [{ id: "faux-1" }] });
 	const continuations: string[] = [];
+	const reviews: string[] = [];
 	const router: FauxResponseFactory = async (t) => {
 		const user = text(t.messages.findLast((m) => m.role === "user")?.content);
 		const results = t.messages.slice(t.messages.findLastIndex((m) => m.role === "user") + 1).filter((m) => m.role === "toolResult").length;
 		if (user.startsWith(GOAL_CONTINUATION_PREFIX) && !results) continuations.push(user);
-		const response = await route(user, results, t);
+		if (user.startsWith(REVIEW_PREFIX) && !results) reviews.push(user);
+		const response = await route(user, results, t) ?? (user.startsWith(REVIEW_PREFIX) ? fauxAssistantMessage("Reviewed: complete") : undefined);
 		if (!response) throw new Error(`unexpected ${user} (${results})`);
 		return response;
 	};
 	faux.setResponses(Array.from({ length: 120 }, () => router));
 	const models = createModels();
 	models.setProvider(faux.provider);
-	const bot = await openBot({ storage: new MemoryStorage(), models, defaultModel: { provider: "faux", modelId: "faux-1" }, toolMode: "direct", plugins: [], settings: { retry: { enabled: false } } }, context);
+	const bot = await openBot({ storage: new MemoryStorage(), models, defaultModel: { provider: "faux", modelId: "faux-1" }, toolMode, plugins: [], scheduler: { timers: false }, settings: { retry: { enabled: false } } }, context);
 	bots.push(bot);
 	const parent = await bot.conversation("test", "liveness", context);
 	const say = async (content: string) => (await parent.submit({ type: "input", content }, context)).wait(context);
 	const messages = async () => (await parent.entries({}, 400, undefined, context)).items.flatMap((e) => e.model ?? []) as Message[];
-	return { bot, parent, say, continuations, messages };
+	return { bot, parent, say, continuations, reviews, messages };
 }
 const call = (name: string, args: Record<string, unknown>) => fauxAssistantMessage(fauxToolCall(name, args as never), { stopReason: "toolUse" });
 
@@ -56,12 +60,39 @@ function premature(mode: Mode) {
 				case "finish": return results ? fauxAssistantMessage("shipped") : call("goal_update", { expected_revision: 1, criteria: [{ id: "shipped", status: "met", evidence: "fixture shipped" }], status: "achieved" });
 				case "spin": return results ? fauxAssistantMessage("still later") : call("goal_read", {});
 				case "talk": return fauxAssistantMessage("still later");
-				case "block": return results ? fauxAssistantMessage("blocked: the fixture server is down; please start it") : call("goal_update", { expected_revision: 1, criteria: [{ id: "shipped", status: "unmet", evidence: "fixture server down" }] });
+				case "block": return results || user.includes("[unmet]") ? fauxAssistantMessage("blocked: the fixture server is down; please start it") : call("goal_update", { expected_revision: 1, criteria: [{ id: "shipped", status: "unmet", evidence: "fixture server down" }] });
 			}
 		}
 		return undefined;
 	};
 }
+
+test.each(["direct", "codemode-only"] as const)("%s: an explicitly authorized scheduled continuation waits instead of falsely reporting no resumption", async (mode) => {
+	const invoke = (name: string, args: Record<string, unknown>) => mode === "direct" ? call(name, args) : call("codemode", { code: `text(await tools.${name}(${JSON.stringify(args)}));` });
+	const at = new Date(Date.now() + 3600000).toISOString();
+	const request = "Resume this goal in one hour; do not do the work now";
+	const { bot, parent, say, continuations } = await setup((user, results) => {
+		if (user.startsWith(GOAL_CONTINUATION_PREFIX)) return fauxAssistantMessage("unexpected immediate continuation");
+		if (user === request) return results === 0 ? invoke("goal_set", goal) : results === 1
+			? invoke("schedule_create", { key: "resume", text: "Ship the fixture feature", at, continue_goal: true }) : fauxAssistantMessage("Registered; waiting for the scheduled wake");
+		return undefined;
+	}, mode);
+	expect((await say(request)).status).toBe("done");
+	expect(await bot.scheduler.list(parent.id)).toHaveLength(1);
+	expect(continuations).toEqual([]);
+	expect((await bot.harness.snapshot(GoalDoc, parent.id, context))?.goal?.status).toBe("active");
+}, 20000);
+
+test("an unrelated reminder never suppresses active-goal continuation", async () => {
+	const { bot, parent, say, continuations } = await setup((user, results) => {
+		if (user.startsWith(GOAL_CONTINUATION_PREFIX)) return fauxAssistantMessage("work still pending");
+		return results === 0 ? call("goal_set", goal) : results === 1
+			? call("schedule_create", { key: "reminder", text: "Drink water", at: new Date(Date.now() + 3600000).toISOString() }) : fauxAssistantMessage("will work later");
+	});
+	expect((await say("Work on the feature and separately remind me to drink water in an hour")).status).toBe("done");
+	expect(await bot.scheduler.list(parent.id)).toHaveLength(1);
+	expect(continuations).toHaveLength(1);
+});
 
 test("an active goal left with nothing running is continued, and the continued turn finishes it", async () => {
 	const { bot, parent, say, continuations } = await setup(premature("finish"));
@@ -85,10 +116,11 @@ test("a continued turn without any tool call (no progress) is not continued agai
 	expect(continuations).toHaveLength(1);
 }, 20_000);
 
-test("a blocker recorded as an unmet criterion ends the continuations", async () => {
+test("an unmet criterion gets a bounded recheck, then a blocker report without tools stops", async () => {
 	const { say, continuations } = await setup(premature("block"));
 	expect((await say("do it")).status).toBe("done");
-	expect(continuations).toHaveLength(1);
+	expect(continuations).toHaveLength(2);
+	expect(continuations[1]).toContain("[unmet]");
 }, 20_000);
 
 test("a new input gets its own continuation budget", async () => {
@@ -133,7 +165,7 @@ test("no continuation while a question to the human is open", async () => {
 test("a turn the user aborts is never continued", async () => {
 	const writing = Promise.withResolvers<void>();
 	const started = Promise.withResolvers<void>();
-	const { parent, continuations } = await setup(async (user, results) => {
+	const { parent, continuations, reviews } = await setup(async (user, results) => {
 		if (user === "do it") {
 			if (!results) return call("goal_set", goal);
 			started.resolve();
@@ -150,6 +182,7 @@ test("a turn the user aborts is never continued", async () => {
 	await aborting;
 	const settled = await submission.wait(context);
 	expect(settled.status).toBe("unanswered");
+	expect(reviews).toEqual([]);
 	await Bun.sleep(150);
 	expect(continuations).toEqual([]);
 }, 20_000);
@@ -222,3 +255,215 @@ test("a subagent that answers while its own DAG runs gets the run's outcome and 
 	expect(childWakes[0]).toContain("You are a subagent");
 	expect(childWakes[0]).toContain("stopped: blocked");
 }, 30_000);
+
+
+const met = (status = "achieved") => ({ expected_revision: 1, criteria: [{ id: "shipped", status: "met", evidence: "unit one done" }], ...(status === "active" ? {} : { status }) });
+
+test.each(["achieved", "active"])("completion review repairs narrowed %s goal and executes second unit", async (status) => {
+	let secondUnit = false;
+	const original = "Implement the whole Master: unit one AND unit two";
+	const { bot, parent, say, reviews, continuations } = await setup((user, results) => {
+		if (user === original) return results === 0 ? call("goal_set", goal) : results === 1 ? call("goal_update", met(status)) : fauxAssistantMessage("unit one finished");
+		if (user.startsWith(REVIEW_PREFIX)) {
+			if (!results) return call("goal_set", { ...goal, objective: original, expected_revision: 2 });
+			return fauxAssistantMessage("scope repaired; unit two remains");
+		}
+		if (user === "implement second unit") { secondUnit = true; return fauxAssistantMessage("unit two implemented and checked"); }
+		if (user.startsWith(GOAL_CONTINUATION_PREFIX)) {
+			if (!results) return call("task", { description: "second unit", prompt: "implement second unit" });
+			if (results === 1) return call("goal_update", { expected_revision: 3, criteria: [{ id: "shipped", status: "met", evidence: "both units implemented and checked" }], status: "achieved" });
+			return fauxAssistantMessage("both done");
+		}
+	});
+	expect((await say(original)).status).toBe("done");
+	expect(reviews).toHaveLength(1);
+	expect(reviews[0]).toContain(original);
+	expect(reviews[0]).toContain("whole original request");
+	expect(secondUnit).toBe(true);
+	expect(continuations).toHaveLength(1);
+	expect((await bot.harness.snapshot(GoalDoc, parent.id, context))?.goal).toMatchObject({ objective: original, status: "achieved" });
+}, 20_000);
+
+test("a complete goal gets one review, metadata revisions cannot loop, unrelated input does not audit stale achievement", async () => {
+	const { say, reviews } = await setup((user, results) => {
+		if (user === "do it") return results === 0 ? call("goal_set", goal) : results === 1 ? call("goal_update", met()) : fauxAssistantMessage("all done");
+		if (user.startsWith(REVIEW_PREFIX)) return results ? fauxAssistantMessage("verified complete") : call("goal_update", { expected_revision: 2, add_assumptions: ["reviewed all scope"] });
+		if (user === "hello") return fauxAssistantMessage("hello");
+	});
+	await say("do it");
+	expect(reviews).toHaveLength(1);
+	await say("hello");
+	expect(reviews).toHaveLength(1);
+}, 20_000);
+
+test("original request is pinned before pending child return and survives its host wake", async () => {
+	const child = Promise.withResolvers<void>();
+	const reviewed = Promise.withResolvers<void>();
+	const original = "Implement both units, including the background part";
+	const { say, reviews, bot, parent } = await setup(async (user, results) => {
+		if (user === "slow child") { await child.promise; return fauxAssistantMessage("child done"); }
+		if (user === original) return results === 0 ? call("goal_set", goal) : results === 1 ? call("goal_update", met()) : results === 2 ? call("task", { description: "slow", prompt: "slow child", run_in_background: true }) : fauxAssistantMessage("started");
+		if (user.startsWith(WAKE_PREFIX)) return results ? fauxAssistantMessage("child finished") : call("task_output", { block: false });
+		if (user.startsWith(REVIEW_PREFIX)) { reviewed.resolve(); return fauxAssistantMessage("reviewed whole scope"); }
+	});
+	await say(original);
+	const pin = await bot.harness.snapshot(LivenessDoc, parent.id, context);
+	expect(reviews).toHaveLength(0);
+	child.resolve();
+	expect(JSON.stringify(pin)).toContain(original);
+	await Promise.race([reviewed.promise, Bun.sleep(5000)]);
+	expect(reviews).toHaveLength(1);
+	expect(reviews[0]).toContain(original);
+	expect((await bot.harness.snapshot(LivenessDoc, parent.id, context))?.originalRequest).toBe(original);
+}, 20_000);
+
+test("review request pin is bounded and explicitly marks truncation", async () => {
+	const original = "begin " + "x".repeat(20_000) + " END-SCOPE";
+	const { say, reviews, bot, parent } = await setup((user, results) => user === original ? results === 0 ? call("goal_set", goal) : results === 1 ? call("goal_update", met()) : fauxAssistantMessage("done") : undefined);
+	await say(original);
+	expect(reviews).toHaveLength(1);
+	expect(reviews[0]).toContain("[original request truncated]");
+	expect(reviews[0]).toContain("END-SCOPE");
+	expect(JSON.stringify(await bot.harness.snapshot(LivenessDoc, parent.id, context)).length).toBeLessThan(10_000);
+}, 20_000);
+
+test.each(["no-goal", "unmet", "abandoned", "subagent"])("completion review skips %s", async (mode) => {
+	const { say, reviews, parent, bot } = await setup((user, results) => {
+		if (user !== "do it") return undefined;
+		if (mode === "no-goal") return fauxAssistantMessage("hello");
+		return results === 0 ? call("goal_set", goal) : results === 1 ? call("goal_update", mode === "unmet" ? { expected_revision: 1, criteria: [{ id: "shipped", status: "unmet", evidence: "permission denied" }] } : met(mode === "abandoned" ? mode : "achieved")) : fauxAssistantMessage("done");
+	});
+	if (mode === "subagent") await bot.harness.commit(async (tx) => { (await tx.doc(LinkDoc, parent.id)).parent = parent.id; }, context);
+	await say("do it");
+	expect(reviews).toHaveLength(0);
+}, 20_000);
+
+
+test("all-met completion waits for an open human ask", async () => {
+	const { say, reviews, continuations } = await setup((user, results) => {
+		if (user !== "do it") return undefined;
+		return results === 0 ? call("goal_set", goal) : results === 1 ? call("goal_update", met()) : results === 2 ? call("ask", { to: "human", kind: "decision", question: "Which release target?", options: ["a", "b"], default: "a" }) : fauxAssistantMessage("waiting for real decision");
+	});
+	await say("do it");
+	expect(reviews).toEqual([]);
+	expect(continuations).toEqual([]);
+}, 20_000);
+
+test("all-met completion waits for a running DAG and its ask event", async () => {
+	const plan = { nodes: [{ id: "q", kind: "ask", description: "Which fixture?" }, { id: "v", kind: "verify", description: "check", covers: ["R"] }], edges: [["q", "v"]], goal: { requirements: ["R"] } };
+	const { say, reviews, continuations } = await setup((user, results) => {
+		if (user.startsWith(WAKE_PREFIX)) return fauxAssistantMessage("waiting for DAG decision");
+		if (user !== "do it") return undefined;
+		return results === 0 ? call("goal_set", goal) : results === 1 ? call("dag_run", { plan }) : results === 2 ? call("goal_update", met()) : fauxAssistantMessage("DAG decision pending");
+	});
+	await say("do it");
+	expect(reviews).toEqual([]);
+	expect(continuations).toEqual([]);
+}, 20_000);
+
+test("one completion review remains available after all three ordinary continuations", async () => {
+	let rounds = 0;
+	const { say, reviews, continuations, bot, parent } = await setup((user, results) => {
+		if (user === "do it") return results ? fauxAssistantMessage("later") : call("goal_set", goal);
+		if (user.startsWith(GOAL_CONTINUATION_PREFIX)) {
+			if (results) return fauxAssistantMessage("unit finished");
+			rounds++;
+			return rounds === 3 ? call("goal_update", met()) : call("goal_read", {});
+		}
+	});
+	await say("do it");
+	expect(continuations).toHaveLength(3);
+	expect(reviews).toHaveLength(1);
+	expect((await bot.harness.snapshot(LivenessDoc, parent.id, context))?.count).toBe(3);
+}, 20_000);
+
+for (const goalStatus of ["absent", "active", "achieved", "abandoned"] as const) {
+	for (const todoStatus of ["pending", "in_progress"] as const) {
+		test(`${goalStatus} goal: ${todoStatus} TODO gets reconciled without automatic completion`, async () => {
+			const { bot, parent, say, continuations, reviews } = await setup((user, results) => {
+				if (user.startsWith(REVIEW_PREFIX)) return fauxAssistantMessage("Review complete; TODO remains unresolved");
+				if (user.startsWith(GOAL_CONTINUATION_PREFIX)) return fauxAssistantMessage("Checks are still unverified");
+				if (results === 0) return call("todo_write", { todos: [{ id: "verify", content: "Verify fixture", status: todoStatus }] });
+				if (goalStatus !== "absent" && results === 1) return call("goal_set", goal);
+				if (goalStatus !== "absent" && goalStatus !== "active" && results === 2) return call("goal_update", { expected_revision: 1, criteria: goalStatus === "achieved" ? [{ id: "shipped", status: "met", evidence: "fixture shipped" }] : [], status: goalStatus });
+				return fauxAssistantMessage("report only");
+			});
+			expect((await say("do it")).status).toBe("done");
+			expect(reviews).toHaveLength(goalStatus === "achieved" ? 1 : 0);
+			expect(continuations).toHaveLength(1);
+			expect(continuations[0]).toContain(`[${todoStatus}] verify: Verify fixture`);
+			expect((await bot.harness.snapshot(TodoDoc, parent.id, context))?.todos[0]?.status).toBe(todoStatus);
+		});
+	}
+}
+
+test("TODO reconciliation can update the list and end without creating a goal", async () => {
+	const { bot, parent, say, continuations } = await setup((user, results) => {
+		if (user.startsWith(GOAL_CONTINUATION_PREFIX)) return results ? fauxAssistantMessage("verified") : call("todo_write", { todos: [{ id: "verify", status: "completed" }] });
+		return results ? fauxAssistantMessage("verified, forgot the list") : call("todo_write", { todos: [{ id: "verify", content: "Verify fixture", status: "in_progress" }] });
+	});
+	expect((await say("do it")).status).toBe("done");
+	expect(continuations).toHaveLength(1);
+	expect((await bot.harness.snapshot(TodoDoc, parent.id, context))?.todos[0]?.status).toBe("completed");
+	expect((await bot.harness.snapshot(GoalDoc, parent.id, context))?.goal).toBeUndefined();
+});
+
+test.each(["completed", "cancelled"])("terminal %s TODOs do not continue a turn", async (status) => {
+	const { say, continuations } = await setup((_user, results) => results ? fauxAssistantMessage("done") : call("todo_write", { todos: [{ id: "verify", content: "Verify fixture", status }] }));
+	expect((await say("do it")).status).toBe("done");
+	expect(continuations).toEqual([]);
+});
+
+test("TODO-only waiting on a human does not continue", async () => {
+	const { say, continuations } = await setup((_user, results) => results === 0
+		? call("todo_write", { todos: [{ id: "verify", content: "Verify fixture" }] })
+		: results === 1 ? call("ask", { to: "human", kind: "decision", question: "Which fixture?", options: ["a", "b"], default: "a" }) : fauxAssistantMessage("waiting for your answer"));
+	expect((await say("do it")).status).toBe("done");
+	expect(continuations).toEqual([]);
+});
+
+test("TODO reconciliation waits for a running child and then follows its wake", async () => {
+	const child = Promise.withResolvers<void>();
+	const reconciled = Promise.withResolvers<void>();
+	const { bot, parent, say, continuations } = await setup(async (user, results) => {
+		if (user === "slow child") { await child.promise; return fauxAssistantMessage("child done"); }
+		if (user === "do it") return results === 0 ? call("todo_write", { todos: [{ id: "verify", content: "Verify child result", status: "in_progress" }] }) : results === 1 ? call("task", { description: "slow", prompt: "slow child", run_in_background: true }) : fauxAssistantMessage("waiting for child");
+		if (user.startsWith(WAKE_PREFIX)) return fauxAssistantMessage("child finished; forgot TODO");
+		if (user.startsWith(GOAL_CONTINUATION_PREFIX)) {
+			if (!results) return call("todo_write", { todos: [{ id: "verify", status: "completed" }] });
+			reconciled.resolve();
+			return fauxAssistantMessage("verified child result");
+		}
+		return undefined;
+	});
+	try {
+		expect((await say("do it")).status).toBe("done");
+		expect(continuations).toEqual([]);
+	} finally { child.resolve(); }
+	await reconciled.promise;
+	expect(continuations).toHaveLength(1);
+	expect((await bot.harness.snapshot(TodoDoc, parent.id, context))?.todos[0]?.status).toBe("completed");
+}, 20_000);
+
+test("an initially unmet goal is not mistaken for completion", async () => {
+	const { bot, parent, say, continuations, reviews } = await setup((user, results) => {
+		if (user.startsWith(REVIEW_PREFIX)) return fauxAssistantMessage("Verified the repair against the original request");
+		if (user.startsWith(GOAL_CONTINUATION_PREFIX)) return results ? fauxAssistantMessage("fixed and verified") : call("goal_update", { expected_revision: 2, criteria: [{ id: "shipped", status: "met", evidence: "repaired and shipped" }], status: "achieved" });
+		return results === 0 ? call("goal_set", goal) : results === 1 ? call("goal_update", { expected_revision: 1, criteria: [{ id: "shipped", status: "unmet", evidence: "test failed; repair still possible" }] }) : fauxAssistantMessage("test failed");
+	});
+	expect((await say("do it")).status).toBe("done");
+	expect(continuations).toHaveLength(1);
+	expect(continuations[0]).toContain("test failed; repair still possible");
+	expect(reviews).toHaveLength(1);
+	expect(reviews[0]).toContain("repaired and shipped");
+	expect((await bot.harness.snapshot(GoalDoc, parent.id, context))?.goal?.status).toBe("achieved");
+});
+
+test("TODO-only tool use cannot evade the continuation budget", async () => {
+	const { say, continuations } = await setup((user, results) => {
+		if (user.startsWith(GOAL_CONTINUATION_PREFIX)) return results ? fauxAssistantMessage("later") : call("goal_read", {});
+		return results ? fauxAssistantMessage("later") : call("todo_write", { todos: [{ id: "verify", content: "Verify fixture" }] });
+	});
+	expect((await say("do it")).status).toBe("done");
+	expect(continuations).toHaveLength(GOAL_CONTINUATION_LIMIT);
+});

@@ -9,8 +9,8 @@ import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { fauxProvider, fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
-import { NativeProvenanceDoc } from "../src/core/claim-cleanup.ts";
-import { ClaimsDoc, acquire, release, type Claim } from "../src/core/claims.ts";
+import { nativeAcquiredTokens, NativeProvenanceDoc } from "../src/core/claim-cleanup.ts";
+import { ClaimsDoc, acquire, release } from "../src/core/claims.ts";
 import { openBot } from "../src/core/bot.ts";
 
 /**
@@ -33,7 +33,9 @@ for (const mode of ["direct", "codemode-only"] as const) for (const [shape, comm
    expect((await submission.wait(context)).status).toBe("done");
    if (shape === "descendant") expect(existsSync(join(dir, "child-ran"))).toBe(true);
    const journal = (await bot.harness.snapshot(NativeProvenanceDoc, root.id, context))!.calls.find(c => c.kind === "process")!;
-   const claim: Claim = journal.acquiredTokens![0]!;
+   const claim = nativeAcquiredTokens(journal)[0]!;
+   expect(journal.acquiredTokens).toBeUndefined();
+   expect(journal.acquiredTokenCount).toBe(nativeAcquiredTokens(journal).length);
    if (journal.phase !== "settled") console.error("native-settlement-diagnostic", JSON.stringify({ mode, shape, journal }));
    expect(journal.phase).toBe("settled");
    const started = journal.processes!.find(e => e.phase === "started")!;

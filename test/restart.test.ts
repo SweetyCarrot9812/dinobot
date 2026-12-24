@@ -24,6 +24,8 @@ function harness(port = 8786, force = false) {
 		log: (message) => logs.push(message),
 		error: (message) => errors.push(message),
 		spawn: async () => { spawned++; return { pid: 21 }; },
+		daemonLockHeld: () => false,
+		readManifestIdentity: async () => ({ path: "/work/dinobot.yaml", sha256: "test-manifest-hash" }),
 		logTail: async () => "tail line 1\ntail line 2",
 	};
 	const routes: Record<string, Route[]> = {};
@@ -31,7 +33,7 @@ function harness(port = 8786, force = false) {
 }
 
 const info = (pid: number, version = "1.2.3", busy: string[] = []) => () =>
-	Response.json({ pid, version, busy, owner: "external" });
+	Response.json({ pid, version, busy, owner: "external", manifestPath: "/work/dinobot.yaml", manifestSha256: "test-manifest-hash" });
 const refused = () => { throw Object.assign(new TypeError("fetch failed: ECONNREFUSED"), { code: "ECONNREFUSED" }); };
 
 describe("runRestart", () => {
@@ -52,7 +54,7 @@ describe("runRestart", () => {
 
 	for (const code of ["ECONNREFUSED", "ConnectionRefused"]) test("initial " + code + " starts exactly once", async () => {
 		const h = harness();
-		h.routes["/v1/daemon"] = [() => { throw Object.assign(new Error("refused"), { code }); }, info(21)];
+		h.routes["/v1/daemon"] = [() => { throw Object.assign(new Error("refused"), { code }); }, refused, info(21)];
 		expect(await runRestart(h.deps)).toBe(0);
 		expect(h.spawned).toBe(1);
 		expect(h.errors).toEqual([]);
@@ -106,6 +108,98 @@ describe("runRestart", () => {
 		expect(h.logs.at(-1)).toBe("Daemon restarted (pid 11, dinobot 1.2.3).");
 	});
 
+	test("an incumbent with the data lock can finish startup without another launch or restart", async () => {
+		const h = harness();
+		h.deps.daemonLockHeld = () => true;
+		h.routes["/v1/daemon"] = [refused, refused, info(31)];
+		expect(await runRestart(h.deps)).toBe(0);
+		expect(h.spawned).toBe(0);
+		expect(h.requests.every(request => request.path === "/v1/daemon")).toBe(true);
+		expect(h.logs.at(-1)).toContain("pid 31");
+	});
+
+	test("an incumbent that keeps its data lock stops fallback after the startup deadline", async () => {
+		const h = harness();
+		h.deps.daemonLockHeld = () => true;
+		h.deps.startMs = 300;
+		h.routes["/v1/daemon"] = Array<Route>(5).fill(refused);
+		expect(await runRestart(h.deps)).toBe(1);
+		expect(h.spawned).toBe(0);
+		expect(h.deps.now()).toBe(300);
+		expect(h.errors.join("\n")).toContain("holds the data directory lock");
+	});
+
+	test("fallback starts exactly once if the incumbent releases its lock and the port remains closed", async () => {
+		const h = harness();
+		h.deps.daemonLockHeld = () => h.deps.now() < 200;
+		h.routes["/v1/daemon"] = [refused, refused, refused, refused, info(21)];
+		expect(await runRestart(h.deps)).toBe(0);
+		expect(h.spawned).toBe(1);
+		expect(h.logs.at(-1)).toContain("pid 21");
+	});
+
+	test("fallback accepts the same manifest if a direct starter wins the launch race", async () => {
+		const h = harness();
+		h.routes["/v1/daemon"] = [refused, refused, info(31)];
+		expect(await runRestart(h.deps)).toBe(0);
+		expect(h.spawned).toBe(1);
+		expect(h.logs.at(-1)).toContain("pid 31");
+	});
+
+	for (const different of ["path", "digest"] as const) test("fallback rejects a responder with a different manifest " + different, async () => {
+		const h = harness();
+		h.deps.daemonLockHeld = () => true;
+		h.routes["/v1/daemon"] = [refused, () => Response.json({
+			pid: 31,
+			version: "1.2.3",
+			manifestPath: different === "path" ? "/elsewhere/dinobot.yaml" : h.deps.manifestPath,
+			manifestSha256: different === "digest" ? "different-hash" : "test-manifest-hash",
+		})];
+		expect(await runRestart(h.deps)).toBe(1);
+		expect(h.spawned).toBe(0);
+		expect(h.errors.join("\n")).toContain("different manifest");
+	});
+
+	test("fallback does not spawn when the lock probe fails for a reason other than contention", async () => {
+		const h = harness();
+		h.deps.daemonLockHeld = () => { throw new Error("permission denied probing data lock"); };
+		h.routes["/v1/daemon"] = [refused, info(21)];
+		expect(await runRestart(h.deps)).toBe(1);
+		expect(h.spawned).toBe(0);
+		expect(h.errors.join("\n")).toContain("permission denied");
+	});
+
+	test("fallback does not spawn after the occupied data lock is followed by an ambiguous transport failure", async () => {
+		const h = harness();
+		h.deps.daemonLockHeld = () => h.deps.now() < 100;
+		h.routes["/v1/daemon"] = [refused, () => { throw Object.assign(new Error("reset"), { code: "ECONNRESET" }); }, info(21)];
+		expect(await runRestart(h.deps)).toBe(1);
+		expect(h.spawned).toBe(0);
+	});
+
+	test("fallback checks the port again when the incumbent releases its lock", async () => {
+		const h = harness();
+		h.deps.daemonLockHeld = () => h.deps.now() === 0;
+		h.routes["/v1/daemon"] = [refused, refused, () => Response.json({
+			pid: 32,
+			version: "1.2.3",
+			manifestPath: "/elsewhere/dinobot.yaml",
+			manifestSha256: "test-manifest-hash",
+		})];
+		expect(await runRestart(h.deps)).toBe(1);
+		expect(h.spawned).toBe(0);
+		expect(h.errors.join("\n")).toContain("different manifest");
+	});
+
+	test("fallback checks the lock again after the final confirmation of port absence", async () => {
+		const h = harness();
+		let launchedDuringProbe = false;
+		h.deps.daemonLockHeld = () => launchedDuringProbe;
+		h.routes["/v1/daemon"] = [refused, () => { launchedDuringProbe = true; return refused(); }, info(31)];
+		expect(await runRestart(h.deps)).toBe(0);
+		expect(h.spawned).toBe(0);
+	});
+
 	test("no daemon running: starts one and waits for it to answer", async () => {
 		const h = harness();
 		h.routes["/v1/daemon"] = [refused, refused, info(21)];
@@ -117,7 +211,7 @@ describe("runRestart", () => {
 
 	test("no daemon running and the start fails: non-zero with the log and the report hint", async () => {
 		const h = harness();
-		h.routes["/v1/daemon"] = [refused];
+		h.routes["/v1/daemon"] = [refused, refused];
 		h.deps.comebackMs = h.deps.startMs = 300;
 		expect(await runRestart(h.deps)).toBe(1);
 		expect(h.spawned).toBe(1);
@@ -126,6 +220,15 @@ describe("runRestart", () => {
 		expect(joined).toContain(join(h.deps.dataDir, "dinobot.log"));
 		expect(joined).toContain("tail line 2");
 		expect(joined).toContain("dinobot report send");
+	});
+
+	test("cold start may take 140 seconds without launching another daemon", async () => {
+		const h = harness();
+		h.routes["/v1/daemon"] = [refused, ...Array<Route>(1400).fill(refused), info(21)];
+		expect(await runRestart(h.deps)).toBe(0);
+		expect(h.deps.now()).toBe(140_000);
+		expect(h.spawned).toBe(1);
+		expect(h.errors).toEqual([]);
 	});
 
 	test("a daemon that predates the restart API is refused with manual guidance", async () => {

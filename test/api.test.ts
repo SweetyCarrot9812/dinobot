@@ -15,6 +15,7 @@ import type { CommandEvent } from "../src/commands/types.ts";
 import { type Bot, openBot } from "../src/core/bot.ts";
 import { ApiClient, HttpError } from "../src/tui/client.ts";
 import type { ClientEvent } from "../src/core/ui-contract.ts";
+import { ClaimsDoc } from "../src/core/claims.ts";
 
 const context = BACKGROUND_CONTEXT;
 test("ApiClient researchReport encodes thread/mission scope and file, returning contained response content", async () => {
@@ -104,6 +105,20 @@ function url(path: string): URL {
 function post(path: string, body: unknown): Promise<Response> {
 	return fetch(url(path), { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
 }
+
+test("claims HTTP acquisition returns non-blocking provenance warnings without settling history", async () => {
+	await start();
+	if (!bot) throw Error("fixture bot missing");
+	await bot.harness.commit(async tx => {
+		const state = await tx.doc(ClaimsDoc);
+		state.nextToken = 101;
+		state.claims.push({ key: "repo:example/a", holder: "conversation:999999", token: 100, intent: "historical", acquiredAt: 0, expiresAt: 1, quarantined: "UNKNOWN prior native provenance" });
+	}, context);
+	const response = await post("/v1/claims", { key: "repo:example/a", holder: "cli:new", intent: "resume" });
+	expect(response.status).toBe(200);
+	expect(await response.json()).toMatchObject({ status: "granted", claim: { token: 101 }, warnings: [{ token: 100, quarantined: "UNKNOWN prior native provenance", coordinationEndedAt: expect.any(Number) }] });
+	expect((await bot.harness.snapshot(ClaimsDoc, context))?.claims.find(c => c.token === 100)?.quarantined).toBe("UNKNOWN prior native provenance");
+});
 
 /** Reads `data:` frames until the stream ends, handing each event to `onEvent`. */
 async function readEvents(response: Response, onEvent: (event: CommandEvent) => Promise<void> = async () => {}) {
@@ -218,7 +233,7 @@ test("rejects a conversation id that is not a positive integer or does not exist
 test("lists tui commands without disabled ones and 404s disabled or tui-less ones", async () => {
 	await start();
 	const listed = (await (await fetch(url("/v1/commands"))).json()) as { commands: { name: string }[] };
-	expect(listed.commands.map((command) => command.name)).toEqual(["accounts", "fast", "help", "login", "logout", "model", "plugins", "reasoning", "search", "sessions"]);
+	expect(listed.commands.map((command) => command.name)).toEqual(["accounts", "fast", "help", "login", "logout", "model", "plugins", "reasoning", "search", "sessions", "slack"]);
 	const args = (await (await fetch(url("/v1/commands/model/arguments"))).json()) as { arguments: { value: string }[] };
 	expect(args.arguments.map((entry) => entry.value)).toEqual(["faux/faux-1", "faux/faux-2"]);
 	expect((await fetch(url("/v1/commands/skills/arguments"))).status).toBe(404);

@@ -1,13 +1,17 @@
+import { createHash } from "node:crypto";
+import { realpath } from "node:fs/promises";
+import { normalize } from "node:path";
+import { acquireDaemonLock, DaemonLockError } from "../core/daemon-lock.ts";
 import { isConnectionRefused } from "./connection-refused.ts";
 import { acquireRestartLease, restartLegacy } from "./legacy-restart.ts";
 import type { DaemonInfo } from "../core/daemon-info.ts";
 import type { RestartResult } from "../core/daemon-restart.ts";
-import { daemonLogPath, daemonLogTail, reportHint, spawnDaemon } from "../tui/daemon.ts";
+import { DAEMON_START_TIMEOUT_MS, daemonLogPath, daemonLogTail, reportHint, spawnDaemon } from "../tui/daemon.ts";
 
 /**
  * `dinobot restart [--force]`: restart the daemon of the manifest safely (ADR 0099's handoff, as an explicit command).
  * The daemon starts its successor itself and stops only when the successor is ready (src/core/daemon-restart.ts),
- * so a failed start leaves the old daemon running. When the connection is refused, it starts one (idempotent).
+ * so a failed start leaves the old daemon running. When the connection is refused, it waits for an existing startup before launching.
  * Busy threads block the restart unless --force: they would be interrupted otherwise.
  */
 export type RestartDependencies = {
@@ -23,6 +27,9 @@ export type RestartDependencies = {
 	error: (message: string) => void;
 	/** Start `dinobot serve --config <manifest>` detached, appending to the daemon log (src/tui/daemon.ts). */
 	spawn: () => Promise<{ pid: number }>;
+	/** Briefly probe the daemon's data directory lock without retaining it. */
+	daemonLockHeld: () => boolean;
+	readManifestIdentity: () => Promise<{ path: string; sha256: string }>;
 	/** The last lines of the daemon log, for startup failures. */
 	logTail: () => Promise<string>;
 	/** How long a daemon that is not running may take to answer after being started. */
@@ -37,7 +44,6 @@ export type RestartDependencies = {
 const REQUEST_MS = 5_000;
 /** The daemon waits up to 60 s for its successor to be ready before it answers. */
 const RESTART_REQUEST_MS = 75_000;
-const START_MS = 15_000;
 const COMEBACK_MS = 90_000;
 
 export function restartDependencies(port: number, dataDir: string, manifestPath: string, force: boolean): RestartDependencies {
@@ -48,6 +54,20 @@ export function restartDependencies(port: number, dataDir: string, manifestPath:
 		spawn: async () => {
 			const child = await spawnDaemon(manifestPath, dataDir);
 			return { pid: child.pid };
+		},
+		daemonLockHeld: () => {
+			try {
+				acquireDaemonLock(dataDir).release();
+				return false;
+			} catch (error) {
+				if (!(error instanceof DaemonLockError)) throw error;
+				return true;
+			}
+		},
+		readManifestIdentity: async () => {
+			const path = await realpath(manifestPath);
+			const text = await Bun.file(path).text();
+			return { path, sha256: createHash("sha256").update(text, "utf8").digest("hex") };
 		},
 		logTail: () => daemonLogTail(dataDir),
 		acquireLease: () => acquireRestartLease(dataDir),
@@ -70,8 +90,8 @@ async function restartUnderLease(deps: RestartDependencies): Promise<number> {
 	const base = "http://127.0.0.1:" + deps.port;
 	const request = (route: string, init: RequestInit = {}, ms = REQUEST_MS) =>
 		deps.fetch(base + route, { ...init, redirect: "error", signal: AbortSignal.timeout(ms) });
-	const info = async (): Promise<DaemonInfo | undefined | null> => {
-		const response = await request("/v1/daemon");
+	const info = async (ms?: number): Promise<DaemonInfo | undefined | null> => {
+		const response = await request("/v1/daemon", undefined, ms);
 		if (response.status === 404) { await response.body?.cancel(); return null; }
 		if (!response.ok) throw new Error("HTTP " + response.status);
 		return (await response.json()) as DaemonInfo;
@@ -118,6 +138,11 @@ async function restartUnderLease(deps: RestartDependencies): Promise<number> {
 			deps.error("The daemon is managed by " + (result.supervisor?.kind ?? "a service manager") + "; this command must not race it. Restart it there: " + how + ".");
 			return 1;
 		}
+		if (result.error === "cooldown") {
+			deps.error("The daemon restarted less than a minute ago; retry in "
+				+ Math.ceil((result.retryAfterMs ?? 0) / 1000) + "s. It is still running. " + manual);
+			return 1;
+		}
 		deps.error("The daemon refused to restart (" + result.error + "); it is still running. " + manual);
 		return 1;
 	}
@@ -140,35 +165,69 @@ async function restartUnderLease(deps: RestartDependencies): Promise<number> {
 	return 1;
 }
 
-/** The connection was positively refused: a restart degrades to starting the daemon (idempotent). */
+/** The API was positively refused. Wait for startup that already owns the dataDir before trying a new process. */
 async function startWhenDown(
 	deps: RestartDependencies,
 	base: string,
-	info: () => Promise<DaemonInfo | undefined | null>,
+	info: (ms?: number) => Promise<DaemonInfo | undefined | null>,
 ): Promise<number> {
-	deps.log("No daemon is running on " + base + "; starting one for " + deps.manifestPath + "...");
-	let spawned: { pid: number };
-	try {
-		spawned = await deps.spawn();
-	} catch (error) {
-		deps.error("Could not start the daemon: " + (error instanceof Error ? error.message : String(error)));
-		return 1;
-	}
-	const deadline = deps.now() + (deps.startMs ?? START_MS);
+	const expected = await deps.readManifestIdentity();
+	const normalizePath = (path: string) => process.platform === "win32" ? normalize(path).toLowerCase() : normalize(path);
+	const expectedPath = normalizePath(expected.path);
+	const deadline = deps.now() + (deps.startMs ?? DAEMON_START_TIMEOUT_MS);
+	let spawned: { pid: number } | undefined;
+	let waitedForLock = false;
+
 	while (deps.now() < deadline) {
-		await deps.sleep(100);
-		const after = await info().catch(() => undefined);
-		if (after?.pid === spawned.pid) {
+		const held = !spawned && deps.daemonLockHeld();
+		const remaining = deadline - deps.now();
+		if (remaining <= 0) break;
+
+		let after: DaemonInfo | undefined | null;
+		try {
+			after = await info(Math.min(REQUEST_MS, remaining));
+		} catch (error) {
+			if (!spawned) {
+				if (!isConnectionRefused(error)) {
+					throw new Error("Cannot confirm the API port is absent; no daemon was started", { cause: error });
+				}
+				if (deps.now() >= deadline) break;
+				if (held || deps.daemonLockHeld()) {
+					if (!waitedForLock) deps.log("Waiting for the daemon holding the data directory lock on " + base + "...");
+					waitedForLock = true;
+				} else {
+					deps.log("No daemon is running on " + base + "; starting one for " + deps.manifestPath + "...");
+					try {
+						spawned = await deps.spawn();
+					} catch (error) {
+						deps.error("Could not start the daemon: " + (error instanceof Error ? error.message : String(error)));
+						return 1;
+					}
+				}
+			}
+			await deps.sleep(Math.min(100, Math.max(0, deadline - deps.now())));
+			continue;
+		}
+		if (!after || !Number.isSafeInteger(after.pid) || after.pid <= 0
+			|| typeof after.manifestPath !== "string" || normalizePath(after.manifestPath) !== expectedPath
+			|| after.manifestSha256 !== expected.sha256) {
+			deps.error("The process answering on " + base + " uses a different manifest or did not report its identity.");
+			return 1;
+		}
+
+		if (after.pid === spawned?.pid) {
 			deps.log("Daemon started (pid " + after.pid + ", dinobot " + after.version + ").");
-			return 0;
-		}
-		// Another daemon took the port between the check and the spawn; it serves the same request.
-		if (after) {
+		} else {
+			// A direct starter may win between our lock probe and the child's acquire. Join the verified winner.
 			deps.log("A daemon (pid " + after.pid + ") is already answering on " + base + ".");
-			return 0;
 		}
+		return 0;
 	}
-	deps.error("dinobot daemon did not come up on " + base + " (log: " + daemonLogPath(deps.dataDir) + ")\n"
+
+	const message = spawned
+		? "dinobot daemon did not come up on " + base
+		: "A daemon holds the data directory lock but did not come up on " + base + "; no replacement was started";
+	deps.error(message + " (log: " + daemonLogPath(deps.dataDir) + ")\n"
 		+ await deps.logTail() + "\n" + reportHint(deps.manifestPath));
 	return 1;
 }

@@ -6,7 +6,7 @@ import type { CommandArgument, CommandEvent, CommandInfo, CommandPromptSpec, Man
 import { type ApplyOutcome, applyManifestChange, recoverInterruptedApply } from "../setup/apply.ts";
 import { detectLocale, resolveLocale, type SetupCopy, setupCopy } from "../setup/locale.ts";
 import type { DagNodeView, SubagentProgress } from "../core/ui-contract.ts";
-import type { Manifest } from "../manifest.ts";
+import type { ManifestConfig } from "../manifest.ts";
 import { checkForUpdate, CURRENT_VERSION, type UpdateInfo } from "../update.ts";
 import { ApiClient, HttpError } from "./client.ts";
 import { ensureDaemon } from "./daemon.ts";
@@ -18,7 +18,7 @@ import { LoginCard, openInBrowser, osc52 } from "./login-card.ts";
 import { MODAL_MARGIN, modalOverlayOptions, type OverlaySize } from "./modal.ts";
 import { activityLabel } from "./blocks/subagents.ts";
 import { Picker, PICKER_HINTS } from "./picker.ts";
-import { displayState } from "./panes/dag.ts";
+import { dagModelText, displayState } from "./panes/dag.ts";
 import { SessionsPicker } from "./panes/sessions.ts";
 import { chooseTheme, FileTuiPreferences, resolveIconSet, type TuiPreferencesStore } from "./preferences.ts";
 import { gateKey } from "./key-gate.ts";
@@ -80,7 +80,7 @@ const PASTE_START = "\x1b[200~";
 const PASTE_END = "\x1b[201~";
 
 /** `setup`: open the setup wizard at start (`dinobot setup [section]`); the value is the section, "" for all of it. */
-export type TuiOptions = { readonly manifest: Manifest; readonly manifestPath: string; readonly thread?: string; readonly setup?: string };
+export type TuiOptions = { readonly manifest: ManifestConfig; readonly manifestPath: string; readonly thread?: string; readonly setup?: string };
 
 export async function runTui(options: TuiOptions): Promise<void> {
 	const recovered = await recoverSetup(options.manifest, options.manifestPath);
@@ -100,7 +100,7 @@ export async function runTui(options: TuiOptions): Promise<void> {
  * A TUI that died while applying setup left a journal next to the manifest; bring the file back in line with the running
  * daemon before connecting (src/setup/apply.ts, invariant I4). True when the previous settings were restored.
  */
-async function recoverSetup(manifest: Manifest, manifestPath: string): Promise<boolean> {
+async function recoverSetup(manifest: ManifestConfig, manifestPath: string): Promise<boolean> {
 	if (manifest.api === undefined) return false;
 	const path = await realpath(manifestPath).catch(() => undefined);
 	if (path === undefined) return false;
@@ -123,7 +123,7 @@ async function gitBranch(): Promise<string | undefined> {
 	}
 }
 
-function contextWindowOf(manifest: Manifest): number | undefined {
+function contextWindowOf(manifest: ManifestConfig): number | undefined {
 	try {
 		return createModels().getModel(manifest.model.provider, manifest.model.modelId)?.contextWindow;
 	} catch {
@@ -172,7 +172,7 @@ export function describeApply(outcome: ApplyOutcome, copy: SetupCopy, request: M
 		case "rolled_back":
 			return { text: text.rolledBack(outcome.reason, outcome.log), level: "error" };
 		case "failed":
-			return { text: text.failed(outcome.reason, outcome.log), level: "error" };
+			return { text: text.failed(outcome.reason, outcome.log, outcome.candidateRetained), level: "error" };
 	}
 }
 
@@ -223,6 +223,8 @@ export class ChatApp {
 	private closeSessions: (() => void) | undefined;
 	private readonly autoShownAsks = new Set<string>();
 	private unsubscribeAsks: (() => void) | undefined;
+	/** Retry timer for the automatic ask picker: one pending retry at a time, cleared on stop/attach. */
+	private askRetryTimer: ReturnType<typeof setTimeout> | undefined;
 	private closeAskPicker: (() => void) | undefined;
 	private stream: AbortController | undefined;
 	private child: { stream: AbortController; state: ChatState; taskId: string } | undefined;
@@ -250,7 +252,7 @@ export class ChatApp {
 
 	constructor(
 		private readonly client: ApiClient,
-		private readonly manifest: Manifest,
+		private readonly manifest: ManifestConfig,
 		thread: string,
 		private readonly startedPid: number | undefined,
 		private readonly branch: string | undefined,
@@ -412,6 +414,8 @@ export class ChatApp {
 
 	private attach(thread: string): void {
 		this.unsubscribeAsks?.();
+		clearTimeout(this.askRetryTimer);
+		this.askRetryTimer = undefined;
 		this.closeAskPicker?.();
 		this.closeSessions?.();
 		this.reasoningQueue = undefined;
@@ -430,11 +434,23 @@ export class ChatApp {
 		this.screen.info.thread = `${CHANNEL}:${thread}`;
 		this.screen.resetReasoning();
 		this.screen.bind(this.state);
-		this.unsubscribeAsks = this.state.subscribe(() => {
-			if (this.openAsks().some(ask => !this.autoShownAsks.has(ask.id)) && this.screen.modal === undefined
-				&& !this.state.data.run && this.screen.prompt.getText().trim() === ""
-				&& !this.screen.inTakeover && !this.updateCheck.signal.aborted) this.openAskPicker(true);
-		});
+		// Permanent fix (Owner 2026-12-19 'approval buttons never show up'): the picker opens for every
+		// unseen open human ask even mid-run or mid-draft -- a running turn receives the choice as a steer
+		// (the picker's own send path), the typed draft survives underneath the modal, and Esc dismisses
+		// while marking every pending ask as shown (no auto-reopen loop). Crucially, state updates are
+		// too sparse to guarantee an idle instant, so a blocked attempt re-arms a bounded retry chain
+		// (5 x 3s) that re-checks the conditions on its own -- the old single-shot gate could miss the
+		// only window forever.
+		const tryAutoAskPicker = (attempt: number): void => {
+			clearTimeout(this.askRetryTimer);
+			this.askRetryTimer = undefined;
+			if (this.updateCheck.signal.aborted) return;
+			const unseen = this.openAsks().some(ask => !this.autoShownAsks.has(ask.id));
+			if (!unseen) return;
+			if (this.screen.modal === undefined && !this.screen.inTakeover) return this.openAskPicker(true);
+			if (attempt < 5) this.askRetryTimer = setTimeout(() => tryAutoAskPicker(attempt + 1), 3_000);
+		};
+		this.unsubscribeAsks = this.state.subscribe(() => tryAutoAskPicker(0));
 		const controller = new AbortController();
 		this.stream = controller;
 		const revision = ++this.modelRevision;
@@ -1188,7 +1204,10 @@ export class ChatApp {
 			// tag that survives clipping. Section headers are dropped on short terminals so the free-text row stays visible.
 			const roomy = this.screen.size().rows >= ASK_ROOMY_ROWS;
 			const options = [
-				...(ask.options ?? []).map((label, option) => ({ id: String(option), label, ...(label === ask.default ? { tag: "default" } : {}), ...(roomy ? { group: "Choices" } : {}) })),
+				// The default carries `current` as well as its tag: the Picker's initial keyboard selection
+				// (the Enter target) then lands on the safe default rather than row 0 -- an auto-opening
+				// authority picker must never turn an in-flight Enter into an accidental approve.
+				...(ask.options ?? []).map((label, option) => ({ id: String(option), label, ...(label === ask.default ? { tag: "default", current: true } : {}), ...(roomy ? { group: "Choices" } : {}) })),
 				{ id: ASK_CUSTOM, label: `Write my own answer${glyph.ellipsis}`, ...(roomy ? { group: "Your answer" } : {}) },
 			];
 			const header = (width: number): string[] => {
@@ -1256,7 +1275,7 @@ export class ChatApp {
 	/** /theme: one row per dinosaur theme, the current one marked; Enter applies and saves it. */
 	private chooseTheme(): void {
 		const current = themeName();
-		const picker = new Picker("Dinosaur theme · Enter: apply", THEME_NAMES.map((name) => ({
+		const picker = new Picker("Theme · Enter: apply", THEME_NAMES.map((name) => ({
 			id: name,
 			label: `${themes[name].species} · ${themes[name].label}`,
 			description: `/theme ${name} · ${themes[name].description}`,
@@ -1342,10 +1361,10 @@ export class ChatApp {
 				const word = wordOf(node);
 				const child = node.handle === undefined ? undefined : this.state.data.subagents.get(node.handle);
 				const detail = (child === undefined ? "" : activityLabel(child)) || node.error || node.result || "";
-				const parts = [node.kind, `attempt ${node.attempt}/${node.maxAttempts}`];
+				const parts = [node.kind, dagModelText(node), `attempt ${node.attempt}/${node.maxAttempts}`];
 				if (node.directParents.length > 0) parts.push(`<- ${node.directParents.map((id) => { const parent = byId.get(id); return parent === undefined ? id : `${id} ${wordOf(parent)}`; }).join(", ")}`);
 				if (detail !== "") parts.push(detail);
-				return { id: node.id, label: `${word} · ${node.id} · ${node.title}`, description: parts.join(" · "), group: `Wave ${node.level + 1}` };
+				return { id: node.id, label: researchText(`${word} · ${node.id} · ${node.title}`), description: parts.map(researchText).join(" · "), group: `Wave ${node.level + 1}` };
 			});
 			return [...(dag.research ? researchPickerOptions(dag.research) : []), ...nodes];
 		};
@@ -1372,7 +1391,16 @@ export class ChatApp {
 				else this.state.notice(`node ${id} has no conversation`);
 			},
 			onCancel: () => this.closeDagPicker?.(),
-		}, () => this.screen.size());
+			onKey: (key) => {
+				if (!matchesKey(key, "ctrl+d")) return false;
+				const node = this.state.data.dag?.nodes.find((candidate) => candidate.id === picker.selected?.id);
+				if (node) {
+					this.closeDagPicker?.();
+					this.state.notice(`node ${researchText(node.id)}\n${dagModelText(node)}`);
+				}
+				return true;
+			},
+		}, () => this.screen.size(), { hints: ["↑↓ navigate", "enter open node", "ctrl+d model/reasoning", "esc close", "type to filter"] });
 		let versions = `${this.state.data.dagVersion}:${this.state.data.subagentsVersion}`;
 		const unsubscribe = this.state.subscribe(() => {
 			const next = `${this.state.data.dagVersion}:${this.state.data.subagentsVersion}`;
@@ -1429,6 +1457,8 @@ export class ChatApp {
 		this.updateCheck.abort();
 		this.unsubscribeAsks?.();
 		this.unsubscribeAsks = undefined;
+		clearTimeout(this.askRetryTimer);
+		this.askRetryTimer = undefined;
 		this.closeAskPicker?.();
 		this.paste.disable();
 		this.closeAgentPicker?.();

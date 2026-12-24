@@ -37,6 +37,9 @@ import { createMemoryCurator, markCuratorDisabled, type MemoryCurator } from "./
 import { createMemoryRecall } from "./memory/recall.ts";
 import { createMemoryRetro, markRetroDisabled, type MemoryRetro } from "./memory/retro.ts";
 import { sessionsExtension } from "../extensions/sessions.ts";
+import {hanoaSourceExtension,type HanoaSourceOptions} from '../extensions/hanoa-source.ts';
+import { schedulerExtension } from "../extensions/scheduler.ts";
+import { Scheduler, scheduleSubmission } from "./scheduler.ts";
 import { skillsExtension } from "../extensions/skills.ts";
 import { type AgentDefinition, PLUGIN_WAKE_REQUEST_PREFIX, subagentsExtension, type SubagentSpawner, type WakeDeliver, WakeDoc, type WakeHandOver } from "../extensions/subagents.ts";
 import { livenessExtension } from "../extensions/liveness.ts";
@@ -76,7 +79,10 @@ import { researchExtension } from "../extensions/research.ts";
 import { reconcileManagedEffects } from "./managed-effects.ts";
 
 export type BotOptions = {
+	readonly hanoaSource?:HanoaSourceOptions;
 	readonly storage: Storage;
+	/** Host test clock; no model-controlled timing configuration. */
+	readonly scheduler?: { now?: () => number; timers?: boolean };
 	readonly models: Models;
 	readonly defaultModel: ModelRef;
 	readonly toolMode: ToolMode;
@@ -147,6 +153,7 @@ const PLUGIN_WAKE_MAX_TEXT_BYTES = 16_384;
 
 export interface Bot {
 	readonly harness: Harness;
+	readonly scheduler: Scheduler;
 	readonly models: Models;
 	readonly skills: SkillStore;
 	readonly skillEvolution: SkillEvolutionService;
@@ -245,6 +252,8 @@ export async function openBot(options: BotOptions, context: Context): Promise<Bo
 	const lsp = new LspManager(options.lsp);
 	registry.install(lspExtension(lsp));
 	let openedHarness: Harness | undefined;
+	const scheduler = new Scheduler(() => { if (!openedHarness) throw new Error("Bot harness is not open"); return openedHarness; }, botContext, options.scheduler?.now);
+	registry.install(schedulerExtension(scheduler));
 	let openedIndex: SessionIndex | undefined;
 	let openedSkills: SkillStore | undefined;
 	let openedCuration: SkillCurationService | undefined;
@@ -429,6 +438,10 @@ export async function openBot(options: BotOptions, context: Context): Promise<Bo
 		return openedHarness;
 	}, work, options.agents, spawner, options.taskOutputMaxWaitMs, { deliver: (delivery, context) => deliverWake(delivery, context), recovery: wakeRecovery, handOver: wakeHandOver, ...(options.wakeDeliveryRetryMs ? { retryMs: options.wakeDeliveryRetryMs } : {}) }));
 	registry.install(dagExtension(work, spawner, options.models, onOutcome));
+	if(options.hanoaSource){
+		if(!spawner.current)throw Error('Hanoa Source requires the native subagent controller');
+		registry.install(hanoaSourceExtension(options.hanoaSource,()=>openedHarness!,spawner.current,options.models,options.storage));
+	}
 	const ordinaryDag = dagContinuation(() => openedHarness!);
 	registry.install(ordinaryDag.extension);
 	const research = createResearchService({
@@ -529,7 +542,11 @@ export async function openBot(options: BotOptions, context: Context): Promise<Bo
 	if (pruned.length > 0) console.log(`dinobot: removed ${pruned.length} empty tui session(s)`);
 	const index = openSessionIndex(harness, options.searchIndexPath ?? ":memory:");
 	openedIndex = index;
-	await index.catchUp(context);
+	// The derived index may have a large backlog. Catch up cooperatively in the background; searches explicitly await
+	// the same serialized catch-up before reading the index, while the daemon itself must become reachable first.
+	void index.catchUp(context).catch((error: unknown) => {
+		console.error(`session index catch-up failed: ${error instanceof Error ? error.message : String(error)}`);
+	});
 	await recoverQueuedTransfers(harness, context);
 	await ordinaryDag.recover(context);
 	await wakeRecovery.current?.(context);
@@ -547,26 +564,28 @@ export async function openBot(options: BotOptions, context: Context): Promise<Bo
 	 * Admission runs on the thread's admission line, so /new cannot rotate the thread between resolution and submission.
 	 */
 	let closed = false;
-	async function wake(pluginId: string, request: PluginWake): Promise<PluginWakeResult> {
+	async function wake(pluginId: string, request: PluginWake, ready?: () => Promise<boolean>): Promise<PluginWakeResult> {
 		if (typeof request.key !== "string" || !PLUGIN_WAKE_KEY.test(request.key)) throw new Error("plugin wake key must match [A-Za-z0-9:._-]{1,200}");
 		if (typeof request.text !== "string" || request.text.trim() === "") throw new Error("plugin wake text must not be empty");
 		if (Buffer.byteLength(request.text, "utf8") > PLUGIN_WAKE_MAX_TEXT_BYTES) throw new Error(`plugin wake text exceeds ${PLUGIN_WAKE_MAX_TEXT_BYTES} bytes`);
 		if (closed) return "unavailable";
 		try {
-			return await admitPluginWake(pluginId, request);
+			return await admitPluginWake(pluginId, request, ready);
 		} catch (error) {
 			if (closed) return "unavailable";
 			throw error;
 		}
 	}
 	const GONE = Symbol("gone");
-	async function admitPluginWake(pluginId: string, request: PluginWake): Promise<PluginWakeResult> {
+	async function admitPluginWake(pluginId: string, request: PluginWake, ready?: () => Promise<boolean>): Promise<PluginWakeResult> {
 		const context = botContext;
 		if (!/^\d+$/.test(request.conversationId)) return "gone";
 		const root = await rootConversation(harness, Number(request.conversationId) as ConversationId, context);
 		if (root === undefined || !(await harness.conversation(root, context))) return "gone";
 		const requestId = `${PLUGIN_WAKE_REQUEST_PREFIX}${pluginId}:${request.key}`;
 		const admit = async (target: Conversation, lineage: readonly ConversationId[]): Promise<PluginWakeResult> => {
+			// Core schedules belong to the exact origin, never a replacement conversation after /new.
+			if (ready && target.id !== root) return "gone";
 			const existing = await harness.commit(async (tx) => {
 				for (const id of [target.id, ...lineage]) {
 					const found = await tx.submissionByRequest(id, requestId);
@@ -583,9 +602,11 @@ export async function openBot(options: BotOptions, context: Context): Promise<Bo
 				}
 				return "duplicate";
 			}
+			if (ready && !await ready()) return "unavailable";
 			// A registration left by a crash before its submission is re-registered with a fresh admission grace, so the
 			// watcher cannot drop it between this commit and the submission below.
 			await wakeHandOver.current?.(target.id, requestId, context, { restartGrace: true });
+			if (ready && !await ready()) return "unavailable";
 			await target.submit({ type: "input", content: `${pluginContinuationPrefix(pluginId)}\n${request.text}`, requestId }, context);
 			return "admitted";
 		};
@@ -617,6 +638,13 @@ export async function openBot(options: BotOptions, context: Context): Promise<Bo
 			console.error(`plugin ${plugin.id} start failed:`, error instanceof Error ? error.message : error);
 		}
 	}
+	scheduler.start((request, ready) => wake("scheduler", request, ready), async (schedule) => {
+		const record = await scheduleSubmission(harness, schedule, botContext);
+		if (record?.type !== "input") return undefined;
+		if (record.status === "done") return { state: "completed", result: answerText((await harness.commit(tx => tx.entry(record.answer), botContext))?.model).slice(0, 4000) };
+		if (record.status === "unanswered") return { state: "failed", result: record.reason };
+		return undefined;
+	}, options.scheduler?.timers ?? true);
 	if (memory.auto.enabled) await memoryCurator.start(harness, context);
 	else await markCuratorDisabled(harness, context);
 	if (memory.retro.enabled) await memoryRetro.start(harness, context);
@@ -677,6 +705,7 @@ export async function openBot(options: BotOptions, context: Context): Promise<Bo
 	let closeTask: Promise<void> | undefined;
 	return {
 		harness,
+		scheduler,
 		models: options.models,
 		skills,
 		skillEvolution,
@@ -768,6 +797,7 @@ export async function openBot(options: BotOptions, context: Context): Promise<Bo
 			return closeTask ??= Promise.resolve().then(async () => {
 				const errors: unknown[] = [];
 				for (const close of [
+					() => scheduler.close(),
 					() => memoryCurator.stop(),
 					() => memoryRetro.stop(),
 					() => curation.stop(),

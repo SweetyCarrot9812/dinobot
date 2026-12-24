@@ -436,6 +436,74 @@ describe("live sessions", () => {
 		await second.bot.conversation("tui", "empty-a", context);
 		expect(Object.keys(await listThreads(second.bot.harness, context))).toContain("tui:empty-a");
 	});
+
+	test("sessionsSnapshot bounds concurrent per-conversation durable reads as threads grow", async () => {
+		const { bot, faux } = await startBot();
+		faux.setResponses(Array.from({ length: 12 }, () => fauxAssistantMessage("ok")));
+		const threads: string[] = [];
+		for (let i = 0; i < 10; i++) {
+			await bot.handle(message(`bound-${i}`, `m${i}`, `message ${i}`), context);
+			threads.push(`test:bound-${i}`);
+		}
+		const measure = async () => {
+			const inFlight = new Set<number>();
+			let maxConcurrent = 0;
+			const original = bot.harness.snapshot.bind(bot.harness);
+			const spy = spyOn(bot.harness, "snapshot").mockImplementation((async (...args: unknown[]) => {
+				const id = args[1];
+				const conversationId = typeof id === "number" ? id : undefined;
+				if (conversationId !== undefined) {
+					inFlight.add(conversationId);
+					maxConcurrent = Math.max(maxConcurrent, inFlight.size);
+				}
+				try {
+					return await (original as (...a: unknown[]) => Promise<unknown>)(...args);
+				} finally {
+					if (conversationId !== undefined) inFlight.delete(conversationId);
+				}
+			}) as never);
+			try {
+				const snapshot = await sessionsSnapshot(bot.harness, bot.index, context);
+				expect(snapshot.sessions.map((session) => session.thread).sort()).toEqual([...threads].sort());
+				return maxConcurrent;
+			} finally {
+				spy.mockRestore();
+			}
+		};
+		expect(await measure()).toBeLessThanOrEqual(8);
+
+		for (let i = 10; i < 12; i++) {
+			await bot.handle(message(`bound-${i}`, `m${i}`, `message ${i}`), context);
+			threads.push(`test:bound-${i}`);
+		}
+		expect(await measure()).toBeLessThanOrEqual(8);
+	});
+
+	test("sessionsSnapshot services a macrotask between batches while listing every sorted session", async () => {
+		const { bot, faux } = await startBot();
+		faux.setResponses(Array.from({ length: 10 }, (_, i) => fauxAssistantMessage(`reply ${i}`)));
+		const threads: string[] = [];
+		for (let i = 0; i < 10; i++) {
+			await bot.handle(message(`yield-${i}`, `m${i}`, `message ${i}`), context);
+			threads.push(`test:yield-${i}`);
+		}
+
+		let finished = false;
+		let servicedBeforeFinish = false;
+		const pending = sessionsSnapshot(bot.harness, bot.index, context).then((snapshot) => {
+			finished = true;
+			return snapshot;
+		});
+		setImmediate(() => {
+			servicedBeforeFinish = !finished;
+		});
+		const snapshot = await pending;
+		expect(servicedBeforeFinish).toBe(true);
+		expect(snapshot.sessions).toHaveLength(threads.length);
+		expect(new Set(snapshot.sessions.map((session) => session.thread))).toEqual(new Set(threads));
+		const sorted = [...snapshot.sessions].sort((a, b) => Number(b.busy) - Number(a.busy) || (b.lastActivityAt ?? 0) - (a.lastActivityAt ?? 0) || a.thread.localeCompare(b.thread));
+		expect(snapshot.sessions.map((session) => session.thread)).toEqual(sorted.map((session) => session.thread));
+	});
 });
 
 describe("tui thread names", () => {

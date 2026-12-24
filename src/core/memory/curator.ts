@@ -106,6 +106,23 @@ export function userTurnText(entry: EntryRecord): string | undefined {
 	return text.startsWith("<from user=\"") ? text : undefined;
 }
 
+/**
+ * Newest entry of a conversation when it predates the memory loop's adoption epoch. Reading one row is enough for the
+ * common restart case; adoption must never replay hundreds of old pages merely to discover that they should be skipped.
+ * Post-epoch history is represented only in post-adoption user-turn numbering: skipped history is never extracted, so
+ * its exact user-turn count is not useful enough to justify an unbounded scan.
+ */
+export async function preEpochAdoptionWatermark(conversation: Conversation, epoch: number, context: Context): Promise<number | undefined> {
+	// Exact turn counts are useful for short histories and cheap there. Beyond this budget the exact count is not
+	// worth replaying the store on every restart; skipped history is never extracted either way.
+	const exactScanBudget = 20;
+	const page = await conversation.entries({}, exactScanBudget + 1, undefined, context);
+	if (page.next === undefined) return undefined;
+	const latest = page.items.reduce<EntryRecord | undefined>((newest, entry) => newest === undefined || entry.id > newest.id ? entry : newest, undefined);
+	const at = latest?.model?.[0]?.timestamp;
+	return latest !== undefined && at !== undefined && at < epoch ? latest.id : undefined;
+}
+
 /** Entries with ids in [minEntryId, maxEntryId], oldest first, read page by page outside any commit. */
 export async function readEntries(conversation: Conversation, minEntryId: number, maxEntryId: number | undefined, context: Context): Promise<EntryRecord[]> {
 	const items: EntryRecord[] = [];
@@ -117,6 +134,7 @@ export async function readEntries(conversation: Conversation, minEntryId: number
 		}, 200, cursor, context);
 		items.push(...page.items);
 		cursor = page.next;
+		if (cursor !== undefined) await new Promise<void>((resolve) => setImmediate(resolve));
 	} while (cursor !== undefined);
 	return items.sort((a, b) => a.id - b.id);
 }
@@ -379,6 +397,8 @@ export function createMemoryCurator(options: CuratorOptions) {
 					const settled = await settle(runtime, project, window, extracted, context);
 					if (settled.event) publish(settled.event);
 					if (settled.next === undefined) return;
+					// The next checkpoint is durable; let other event-loop work run before extracting it.
+					await new Promise<void>((resolve) => setImmediate(resolve));
 					token = settled.next;
 				}
 			},
@@ -400,7 +420,24 @@ export function createMemoryCurator(options: CuratorOptions) {
 		if (conversation === undefined) return;
 		const project = await projectOf(harness, conversationId, options.workspaceRoot, context);
 		if (project === undefined) return;
-		const seen = (await harness.snapshot(CuratorDoc, conversationId, context))?.scannedTo ?? 0;
+		const previous = await harness.snapshot(CuratorDoc, conversationId, context);
+		let seen = previous?.scannedTo ?? 0;
+		if (seen === 0 && (previous?.window.window ?? 0) === 0 && (previous?.window.cursorTurn ?? 0) === 0) {
+			const watermark = await preEpochAdoptionWatermark(conversation, epoch, context);
+			if (watermark !== undefined) {
+				const adopted = await harness.commit(async (tx) => {
+					const record = await tx.conversation(conversationId);
+					if (record === undefined || record.owner !== undefined) return false;
+					const draft = await tx.doc(CuratorDoc, conversationId);
+					if (draft.scannedTo !== 0 || draft.window.window !== 0 || draft.window.cursorTurn !== 0) return false;
+					draft.scannedTo = watermark;
+					draft.scannedAt = now();
+					return true;
+				}, context);
+				if (!adopted) return;
+				seen = watermark;
+			}
+		}
 		const entries = await readEntries(conversation, seen + 1, undefined, context);
 		await harness.commit(async (tx) => {
 			const record = await tx.conversation(conversationId);

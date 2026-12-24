@@ -113,6 +113,11 @@ export async function restartDaemonAfterUpdate(target: string, deps: DaemonResta
 			deps.log("The daemon is managed by " + (result.supervisor?.kind ?? "a service manager") + "; restart it there: " + how + ".");
 			return 0;
 		}
+		if (result.error === "cooldown") {
+			deps.error("The daemon restarted less than a minute ago; retry in "
+				+ Math.ceil((result.retryAfterMs ?? 0) / 1000) + "s. It is still running " + before.version + ". " + manual);
+			return 1;
+		}
 		deps.error("The daemon refused to restart (" + result.error + "); it is still running " + before.version + ". " + manual);
 		return 1;
 	}

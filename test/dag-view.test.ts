@@ -44,6 +44,28 @@ function closure(ids: readonly string[], parents: (id: string) => readonly strin
 	return memo;
 }
 
+test("node model/reasoning projection preserves plan settings across pending and settled states without inventing observations", () => {
+	const plan = randomPlan(1, 3, 0);
+	Object.assign(plan.nodes[0]!, { route: "provider/model", reasoning: "high" });
+	Object.assign(plan.nodes[1]!, { route: "inherit", reasoning: "off" });
+	plan.nodes.push({ id: "ask", kind: "ask", route: "ignored/model", reasoning: "max" });
+	plan.nodes.find((n) => n.id === "v")!.post = [{ kind: "check", id: "suite" }];
+	const run = createRun("model-view", plan, 0);
+	expect(run.status).toBe("running");
+	const pending = dagView(run);
+	expect(pending.nodes.find((n) => n.id === "n0")).toMatchObject({ route: "provider/model", reasoning: "high", executor: "subagent", attempt: 0 });
+	expect(pending.nodes.find((n) => n.id === "n1")).toMatchObject({ route: "inherit", reasoning: "off" });
+	const omitted = pending.nodes.find((n) => n.id === "n2")!;
+	expect(Object.hasOwn(omitted, "route")).toBe(false);
+	expect(Object.hasOwn(omitted, "reasoning")).toBe(false);
+	expect(pending.nodes.find((n) => n.id === "v")?.executor).toBe("check");
+	expect(pending.nodes.find((n) => n.id === "ask")?.executor).toBe("orchestrator");
+	start(run, "n0", "sa-explicit", 1);
+	succeed(run, "n0", "done", 2);
+	expect(dagView(run).nodes.find((n) => n.id === "n0")).toMatchObject({ state: "succeeded", route: "provider/model", reasoning: "high" });
+	expect(plan.nodes[0]?.route).toBe("provider/model");
+});
+
 const layoutOf = (view: DagView) => view.nodes.map((n) => ({ id: n.id, level: n.level, parents: n.parents }));
 
 describe("dag view layout (ADR 0032)", () => {

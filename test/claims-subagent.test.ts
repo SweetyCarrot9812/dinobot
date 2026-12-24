@@ -69,7 +69,7 @@ test("only an unfenced ancestor's claim is exempt; fenced ancestors, siblings an
 	expect(acquire(state, { key: "repo:x/d", holder: "t:other", intent: "foreign", ttlMs: 1000 }, 0).status).toBe("conflict");
 });
 
-test("a subagent still conflicts with a claim another thread holds", async () => {
+test("a subagent can take over an idle thread's historical claim", async () => {
 	const { bot, faux } = await start();
 	faux.setResponses([
 		fauxAssistantMessage(fauxToolCall("work_claim", { key: "repo:y", intent: "other thread" }), { stopReason: "toolUse" }),
@@ -82,6 +82,9 @@ test("a subagent still conflicts with a claim another thread holds", async () =>
 	await bot.handle({ channel: "test", threadKey: "other", messageId: "m0", userId: "U1", text: "hold" }, context);
 	const outcome = await bot.handle({ channel: "test", threadKey: "parent", messageId: "m1", userId: "U1", text: "go" }, context);
 	const parentAnswer = JSON.parse(outcome.status === "answered" ? outcome.text : "{}") as { text: string };
-	expect(parentAnswer.text).toContain("Conflict");
-	expect(parentAnswer.text).toContain("repo:y held by test:other");
+	const child = JSON.parse(parentAnswer.text.slice(parentAnswer.text.indexOf("{"), parentAnswer.text.lastIndexOf("}") + 1)) as { isError: boolean };
+	expect(child.isError).toBe(false);
+	const claims = await liveClaims(bot.harness, context);
+	expect(claims.find(c => c.holder === "test:other")).toMatchObject({ coordinationEndedAt: expect.any(Number) });
+	expect(claims.some(c => c.key === "repo:y/src" && c.coordinationEndedAt === undefined)).toBe(true);
 });

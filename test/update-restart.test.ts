@@ -1,10 +1,16 @@
 import { describe, expect, test } from "bun:test";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import { restartDaemonAfterUpdate, type DaemonRestartDependencies } from "../src/cli/update-restart.ts";
-import { detectSupervisor, successorArgv } from "../src/core/daemon-restart.ts";
+import {
+	detectSupervisor, isCompiledBinaryMain, recordRestart, restartCooldownRemaining, RESTART_COOLDOWN_MS, successorArgv,
+} from "../src/core/daemon-restart.ts";
 
 type Route = (init?: RequestInit) => Response | Promise<Response>;
 
 function harness(files: Record<string, string>, routes: { info: Route[]; restart?: Route }) {
+	const canonicalFiles = Object.fromEntries(Object.entries(files).map(([path, body]) => [resolve(path), body]));
 	const logs: string[] = [];
 	const errors: string[] = [];
 	const requests: { path: string; body?: unknown }[] = [];
@@ -13,7 +19,7 @@ function harness(files: Record<string, string>, routes: { info: Route[]; restart
 	const deps: DaemonRestartDependencies = {
 		env: {}, cwd: "/work", home: "/home/u",
 		readFile: async (path) => {
-			if (path in files) return files[path]!;
+			if (resolve(path) in canonicalFiles) return canonicalFiles[resolve(path)]!;
 			throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
 		},
 		fetch: (async (input: string | URL | Request, init?: RequestInit) => {
@@ -179,5 +185,47 @@ describe("successorArgv", () => {
 			.toEqual(["/bin/bun", "/home/.bun/bin/dinobot", "serve", "--config", "a.yaml"]);
 		expect(successorArgv("/usr/local/bin/dinobot", "/$bunfs/root/dinobot", ["/usr/local/bin/dinobot", "/$bunfs/root/dinobot", "serve"], "serve"))
 			.toEqual(["/usr/local/bin/dinobot", "serve"]);
+	});
+
+	test("treats a Windows ~BUN embedded main as compiled, not as a script to rerun", () => {
+		// The failure seen in the wild: main was "B:/~BUN/root/dinobot.exe" and the old check
+		// produced ["bun", "B:/~BUN/root/dinobot.exe", "serve"] -> "unknown command ..." on boot.
+		const argv = ["C:\\Tools\\dinobot.exe", "B:/~BUN/root/dinobot.exe", "serve", "--config", "a.yaml"];
+		expect(successorArgv("C:\\Tools\\dinobot.exe", "B:/~BUN/root/dinobot.exe", argv, "serve"))
+			.toEqual(["C:\\Tools\\dinobot.exe", "serve", "--config", "a.yaml"]);
+		expect(isCompiledBinaryMain("B:/~BUN/root/dinobot.exe")).toBe(true);
+		expect(isCompiledBinaryMain("B:\\~BUN\\root\\dinobot.exe")).toBe(true);
+		expect(isCompiledBinaryMain("C:\\Users\\u\\source\\src\\main.ts")).toBe(false);
+	});
+});
+
+describe("restart cooldown", () => {
+	test("ignores a missing, corrupt or future stamp and expires after the window", async () => {
+		const stamps: Record<string, string> = {};
+		const readFile = async (path: string) => {
+			if (path in stamps) return stamps[path]!;
+			throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+		};
+		const now = () => 100_000;
+		expect(await restartCooldownRemaining("/data", { now, readFile })).toBe(0);
+		stamps[join("/data", ".restart", "last-restart")] = "not-a-number";
+		expect(await restartCooldownRemaining("/data", { now, readFile })).toBe(0);
+		stamps[join("/data", ".restart", "last-restart")] = String(100_000 + 30_000);
+		expect(await restartCooldownRemaining("/data", { now, readFile })).toBe(0);
+		stamps[join("/data", ".restart", "last-restart")] = String(100_000 - RESTART_COOLDOWN_MS + 15_000);
+		expect(await restartCooldownRemaining("/data", { now, readFile })).toBe(15_000);
+		stamps[join("/data", ".restart", "last-restart")] = String(100_000 - RESTART_COOLDOWN_MS);
+		expect(await restartCooldownRemaining("/data", { now, readFile })).toBe(0);
+	});
+
+	test("recordRestart persists a stamp the successor can read", async () => {
+		const dataDir = await mkdtemp(join(tmpdir(), "dinobot-cooldown-"));
+		try {
+			expect(await restartCooldownRemaining(dataDir, { now: () => 50_000 })).toBe(0);
+			await recordRestart(dataDir, () => 50_000);
+			expect(await restartCooldownRemaining(dataDir, { now: () => 50_000 + 30_000 })).toBe(RESTART_COOLDOWN_MS - 30_000);
+		} finally {
+			await rm(dataDir, { recursive: true, force: true });
+		}
 	});
 });

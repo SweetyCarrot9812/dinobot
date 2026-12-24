@@ -84,6 +84,9 @@ export function dagView(run: RunState): DagView {
 		return {
 			id,
 			kind: node.kind,
+			...(node.route === undefined ? {} : { route: node.route }),
+			...(node.reasoning === undefined ? {} : { reasoning: node.reasoning }),
+			executor: node.kind === "ask" ? "orchestrator" : node.kind === "verify" && node.post?.some((p) => p.kind === "check") ? "check" : "subagent",
 			title: firstLine(node.description, TITLE_CHARS),
 			state: stateOf(run, id, ready),
 			level: layout.level[id]!,

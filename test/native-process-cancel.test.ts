@@ -7,7 +7,7 @@ import {BACKGROUND_CONTEXT as context} from "@earendil-works/chord/context";
 import {createModels} from "@earendil-works/pi-ai/models";
 import {fauxProvider,fauxAssistantMessage,fauxToolCall} from "@earendil-works/pi-ai/providers/faux";
 import {openNodeSqliteStorage} from "@earendil-works/pi-durable/storage/sqlite/node";
-import {NativeProvenanceDoc} from "../src/core/claim-cleanup.ts";
+import {nativeAcquiredTokens, NativeProvenanceDoc} from "../src/core/claim-cleanup.ts";
 import {ClaimsDoc,release} from "../src/core/claims.ts";
 import {openBot} from "../src/core/bot.ts";
 for(const mode of ["direct","codemode-only"] as const)test("actual active Bash cancellation cannot clear descendant uncertainty "+mode,async()=>{
@@ -20,7 +20,7 @@ for(const mode of ["direct","codemode-only"] as const)test("actual active Bash c
  const storage=await openNodeSqliteStorage(join(dir,"host.sqlite"));const bot=await openBot({storage,models,defaultModel:{provider:"faux",modelId:"m"},workspaceRoot:dir,toolMode:mode,plugins:[]},context);
  try{const root=await bot.conversation("test",mode+"cancel",context);await root.submit({type:"input",content:"start"},context);let child:any;let callState;
  for(let i=0;i<600;i++){try{child=JSON.parse(await readFile(join(dir,"ready.json"),"utf8"));}catch{}callState=(await bot.harness.snapshot(NativeProvenanceDoc,root.id,context))?.calls.find(c=>c.kind==="process");if(child && callState?.processes?.some(e=>e.phase==="started"))break;await Bun.sleep(10);}
- expect(child.nonce).toBe(nonce);expect(()=>process.kill(child.pid,0)).not.toThrow();expect(callState!.phase).toBe("unknown");const original=callState!.acquiredTokens![0]!;
+ expect(child.nonce).toBe(nonce);expect(()=>process.kill(child.pid,0)).not.toThrow();expect(callState!.phase).toBe("unknown");const original=nativeAcquiredTokens(callState!)[0]!;
  await root.abort(context);expect((await bot.harness.snapshot(NativeProvenanceDoc,root.id,context))!.calls.find(c=>c.kind==="process")!.phase).toBe("unknown");expect((await bot.harness.snapshot(ClaimsDoc,context))!.claims.find(c=>c.token===original.token)!.quarantined).toContain("UNKNOWN");
  await bot.harness.commit(async tx=>expect(release(await tx.doc(ClaimsDoc),original.holder,original.key,Date.now()+10000000)).toHaveLength(0),context);
  console.log(JSON.stringify({mode,actualAbortCompleted:true,original,child,canonicalSettlement:false}));

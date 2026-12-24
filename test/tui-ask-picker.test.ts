@@ -51,29 +51,28 @@ test("I7 options projection tolerates malformed choices without dropping the ask
 	expect(asksIn({ ask: { ...ask(), options: undefined } })[0]).not.toHaveProperty("options");
 });
 
-test("S1 automatic picker waits for turn end and sends structured index, not label", async () => {
+test("S1 automatic picker opens immediately even mid-run and sends structured index as a steer, not label", async () => {
 	const h = setup();
 	try {
 		h.app.chat.apply({ type: "run_start", inputs: [] });
 		const question = ask({ question: "😀".repeat(90) });
 		h.emit(question);
-		expect(h.app.screen.modal).toBeUndefined();
+		// Permanent visibility contract (Owner 2026-12-19): no wait for turn end; the choice is steered into the running turn.
+		expect(h.app.screen.modal).toBeInstanceOf(Picker);
 		expect(notices(h.app).some(text => text.includes("Choices: 1) SQLite  2) Postgres — /choose to pick, or answer in chat."))).toBe(true);
-		h.app.chat.apply({ type: "run_end", inputs: [] });
 		const picker = h.app.screen.modal as Picker;
-		expect(picker).toBeInstanceOf(Picker);
 		expect(picker.title).toBe("Question");
 		expect(picker.render(100).join("\n")).toContain("😀".repeat(10));
-		expect(optionRows(picker)).toEqual([{ id: "0", label: "SQLite", tag: "default", group: "Choices" }, { id: "1", label: "Postgres", group: "Choices" }, { id: "custom", label: "Write my own answer...", group: "Your answer" }]);
+		expect(optionRows(picker)).toEqual([{ id: "0", label: "SQLite", tag: "default", current: true, group: "Choices" }, { id: "1", label: "Postgres", group: "Choices" }, { id: "custom", label: "Write my own answer...", group: "Your answer" }]);
 		h.key("\x1b[B"); h.key("\r"); await flush();
-		expect(h.sends).toEqual([["tui", "main", `[ask ${question.id}] choice #2`, userInfo().username, undefined, undefined, { askId: question.id, option: 1 }]]);
+		expect(h.sends).toEqual([["tui", "main", `[ask ${question.id}] choice #2`, userInfo().username, "steer", undefined, { askId: question.id, option: 1 }]]);
 		expect(h.app.screen.modal).toBeUndefined();
 		picker.handleInput("\r");
 		expect(h.sends).toHaveLength(1);
 	} finally { h.app.stop(); }
 });
 
-test("automatic picker safeguards: draft, other modal, already shown, no eligible ask", async () => {
+test("automatic picker safeguards: other modal blocks, draft does not, already shown, no eligible ask", async () => {
 	for (const reason of ["draft", "modal", "shown", "expired", "main", "answered"]) {
 		const h = setup();
 		try {
@@ -87,11 +86,11 @@ test("automatic picker safeguards: draft, other modal, already shown, no eligibl
 			if (reason === "main") question = ask({ to: "main" });
 			if (reason === "answered") question = ask({ state: "answered" });
 			h.emit(question); h.app.chat.notice("another update");
-			expect(h.app.screen.modal).toBe(reason === "modal" ? other : undefined);
+			expect(h.app.screen.modal).toBe(reason === "modal" ? other : reason === "draft" ? h.app.screen.modal : undefined);
 			if (reason === "draft") {
-				expect(h.app.screen.prompt.getText()).toBe("unfinished draft");
-				h.app.screen.prompt.setText(""); h.app.chat.notice("idle update");
+				// New contract: a draft never blocks the picker; the typed text survives underneath the modal.
 				expect(h.app.screen.modal).toBeInstanceOf(Picker);
+				expect(h.app.screen.prompt.getText()).toBe("unfinished draft");
 			}
 		} finally { h.app.stop(); }
 	}
@@ -121,6 +120,10 @@ test("/choose opens the first-asked question; no question produces local notice"
 		h.emit(ask({ id: "b".repeat(32), deadlineAt: Date.now() + 120_000, question: "First asked" }));
 		h.emit(ask());
 		h.emit(ask({ id: "c".repeat(32), deadlineAt: Date.now() + 180_000, to: "main" }));
+		// New contract: the picker auto-opened at the first emit even mid-run, so typing /choose now
+		// would land in the picker filter. Exercise the manual command path after Esc dismissal instead.
+		h.key("");
+		expect(h.app.screen.modal).toBeUndefined();
 		h.submit("/choose");
 		const picker = h.app.screen.modal as Picker;
 		expect(picker.title).toBe("Question 1 of 2");
@@ -250,8 +253,8 @@ test("simultaneous asks share one modal with Q tabs in asked order; answering ad
 		const q3 = ask({ id: "3".repeat(32), kind: "clarification", question: "What scope?", default: "Full", deadlineAt: Date.now() + 61_000 });
 		delete q3.options;
 		h.emit(q1); h.emit(q2); h.emit(q3);
-		expect(h.app.screen.modal).toBeUndefined();
-		h.app.chat.apply({ type: "run_end", inputs: [] });
+		// New contract: the modal opens immediately, even mid-run; no run_end wait.
+		expect(h.app.screen.modal).toBeInstanceOf(Picker);
 		let picker = h.app.screen.modal as Picker;
 		expect(picker.title).toBe("Question 1 of 3");
 		let shown = screenText(h);
@@ -266,7 +269,7 @@ test("simultaneous asks share one modal with Q tabs in asked order; answering ad
 		expect((h.app.screen.modal as Picker).title).toBe("Question 1 of 3");
 		// Answer Q1 with its second option; the modal stays open on the next question.
 		h.key("\x1b[B"); h.key("\r"); await flush();
-		expect(h.sends).toEqual([["tui", "main", `[ask ${q1.id}] choice #2`, userInfo().username, undefined, undefined, { askId: q1.id, option: 1 }]]);
+		expect(h.sends).toEqual([["tui", "main", `[ask ${q1.id}] choice #2`, userInfo().username, "steer", undefined, { askId: q1.id, option: 1 }]]);
 		picker = h.app.screen.modal as Picker;
 		// Numbers stay stable; the answered question stays in the tab row marked sent.
 		expect(picker.title).toBe("Question 2 of 3");
@@ -303,12 +306,13 @@ test("free-text row survives any filter and seeds the prompt with the ask id and
 		expect(h.sends).toEqual([]);
 		expect(h.app.screen.modal).toBeUndefined();
 		expect(h.app.screen.prompt.getText()).toBe(`[ask ${q1.id}] answer: only what is safe`);
-		// While the human writes, the other question does not pop over the draft.
+		// New contract: the other unseen question MAY pop over the draft -- nothing is lost, the typed
+		// text survives underneath the modal and Esc dismisses. q1 was already auto-shown when first
+		// emitted, so the modal opens directly on the unseen q2.
 		h.app.chat.notice("update");
-		expect(h.app.screen.modal).toBeUndefined();
-		h.app.screen.prompt.setText(""); h.app.chat.notice("idle");
 		const next = h.app.screen.modal as Picker;
 		expect(next).toBeInstanceOf(Picker);
+		expect(h.app.screen.prompt.getText()).toBe(`[ask ${q1.id}] answer: only what is safe`);
 		expect(next.render(100).join("\n")).toContain("Second");
 		// The unsent free-text question stays reachable as Q1, but focus starts on the unseen one.
 		expect(next.title).toBe("Question 2 of 2");
@@ -355,4 +359,77 @@ test("short terminals drop section headers so the free-text row stays visible", 
 		expect(picker.entries.every(row => row.kind === "option")).toBe(true);
 		expect(picker.render(Number(modalOverlayOptions(app.screen.size()).width)).join("\n")).toContain("Write my own answer");
 	} finally { app.stop(); }
+});
+
+test("blocked auto-open retries after the obstructing modal closes and stops at the bound", async () => {
+	const h = setup();
+	const now = Date.now();
+	jest.useFakeTimers();
+	const clock = spyOn(Date, "now").mockReturnValue(now);
+	try {
+		await flush();
+		const other = new Picker("Other", [], { onChoose: () => {}, onCancel: () => {} }, () => h.app.screen.size());
+		h.app.screen.openModal(other, { anchor: "center", width: 60 });
+		// Emit while another modal obstructs: the picker must NOT replace it, but a retry is armed.
+		h.emit(ask({ deadlineAt: now + 300_000 }));
+		expect(h.app.screen.modal).toBe(other);
+		// Retries fire while the modal is still open: still obstructed, no takeover.
+		jest.advanceTimersByTime(3_000);
+		expect(h.app.screen.modal).toBe(other);
+		// Once the obstruction closes, the next retry shows the question picker.
+		h.app.screen.closeModal(other);
+		jest.advanceTimersByTime(3_000);
+		const picker = h.app.screen.modal as Picker;
+		expect(picker).toBeInstanceOf(Picker);
+		expect(picker.title).toBe("Question");
+	} finally { clock.mockRestore(); jest.useRealTimers(); h.app.stop(); }
+});
+
+test("retry chain expires after five attempts when the obstruction never clears", async () => {
+	const h = setup();
+	const now = Date.now();
+	jest.useFakeTimers();
+	const clock = spyOn(Date, "now").mockReturnValue(now);
+	try {
+		await flush();
+		const other = new Picker("Other", [], { onChoose: () => {}, onCancel: () => {} }, () => h.app.screen.size());
+		h.app.screen.openModal(other, { anchor: "center", width: 60 });
+		h.emit(ask({ deadlineAt: now + 300_000 }));
+		// 5 retries x 3s = 15s of attempts; after the chain exhausts, no timer remains and the
+		// ask stays answerable through /choose (never lost).
+		jest.advanceTimersByTime(20_000);
+		expect(h.app.screen.modal).toBe(other);
+		h.app.screen.closeModal(other);
+		jest.advanceTimersByTime(10_000);
+		expect(h.app.screen.modal).toBeUndefined();
+		h.submit("/choose");
+		expect(h.app.screen.modal).toBeInstanceOf(Picker);
+	} finally { clock.mockRestore(); jest.useRealTimers(); h.app.stop(); }
+});
+
+test("authority ask: a bare Enter sends the default (deny), never the first row (approve)", async () => {
+	// Regression guard for the accidental-approve hazard (independent review 2026-12-19): the Hanoa
+	// Source approval ask is options [approve, deny] with default deny; the initial selection must sit
+	// on the default so an in-flight Enter while the picker auto-opens cannot approve storage authority.
+	const h = setup();
+	try {
+		await flush();
+		const question = ask({ kind: "authority", options: ["approve", "deny"], default: "deny" });
+		h.emit(question);
+		expect(h.app.screen.modal).toBeInstanceOf(Picker);
+		h.key("\r"); await flush();
+		expect(h.sends).toEqual([["tui", "main", `[ask ${question.id}] choice #2`, userInfo().username, undefined, undefined, { askId: question.id, option: 1 }]]);
+	} finally { h.app.stop(); }
+});
+
+test("asks without a default keep first-row initial selection", async () => {
+	const h = setup();
+	try {
+		await flush();
+		const question = ask({ default: "", options: ["alpha", "beta"] });
+		h.emit(question);
+		expect(h.app.screen.modal).toBeInstanceOf(Picker);
+		h.key("\r"); await flush();
+		expect(h.sends).toEqual([["tui", "main", `[ask ${question.id}] choice #1`, userInfo().username, undefined, undefined, { askId: question.id, option: 0 }]]);
+	} finally { h.app.stop(); }
 });

@@ -8,8 +8,8 @@ import { createModels } from "@earendil-works/pi-ai/models";
 import { fauxProvider, fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { openBot, type Bot } from "../src/core/bot.ts";
-import { NativeProvenanceDoc, unfenceSettledTx } from "../src/core/claim-cleanup.ts";
-import { AUTO_RECONCILE_ACTOR, ClaimReconcileAuditDoc } from "../src/core/claim-reconcile.ts";
+import { NativeProvenanceDoc, OwnerClaimsDoc, unfenceSettledTx, type NativeCall } from "../src/core/claim-cleanup.ts";
+import { AUTO_RECONCILE_ACTOR, autoReconcile, ClaimReconcileAuditDoc } from "../src/core/claim-reconcile.ts";
 import { acquire, type Claim, ClaimsDoc, type ClaimsState, claimOnce, FENCE_RECHECK_MS, overlaps, release, unfence } from "../src/core/claims.ts";
 
 /**
@@ -126,9 +126,9 @@ async function withHeldProcess(dir: string, body: (command: string, ready: () =>
 }
 const claims = async (bot: Bot) => (await bot.harness.snapshot(ClaimsDoc, context))!.claims;
 
-test("released-but-fenced claim: refused while the orphan lives, granted to a waiter once the OS proves it exited", () => withBot(async (bot, dir, run) => {
-	const first = await run("holder", [["work_claim", { key: "owned:auto", intent: "edit" }], ["bash", { command: outliving(2500) }], ["work_release", { key: "owned:auto" }]]);
-	expect(first).toContain("Lease ended but still fenced");
+test("released-but-fenced claim: refused while the orphan lives, granted to a waiter once the OS proves it exited", () => withBot(async (bot, dir, run) => withHeldProcess(dir, async (command, ready, release) => {
+	await run("holder", [["work_claim", { key: "owned:auto", intent: "edit" }], ["bash", { command }], ["work_release", { key: "owned:auto" }]]);
+	await ready();
 	const fenced = (await claims(bot)).find(c => c.key === "owned:auto")!;
 	expect(fenced.quarantined).toBe(NATIVE);
 	expect(fenced.expiresAt).toBeLessThanOrEqual(Date.now()); // release ended the lease, the fence keeps it live
@@ -142,11 +142,10 @@ test("released-but-fenced claim: refused while the orphan lives, granted to a wa
 	expect((await bot.harness.snapshot(ClaimReconcileAuditDoc, context))?.entries ?? []).toHaveLength(0);
 
 	// Liveness: a bounded wait is granted after the orphan exits, without an operator and without a claim change event.
-	const started = Date.now();
+	await release();
 	const granted = await run("contender-wait", [["work_claim", { key: "owned:auto", intent: "mine", wait_ms: 20_000 }]]);
 	expect(existsSync(join(dir, "drained"))).toBe(true);
 	expect(granted).toContain("Claimed owned:auto");
-	expect(Date.now() - started).toBeLessThan(20_000);
 	const now = (await claims(bot)).filter(c => c.key === "owned:auto");
 	expect(now).toHaveLength(1);
 	expect(now[0]!.holder).not.toBe(fenced.holder);
@@ -157,36 +156,121 @@ test("released-but-fenced claim: refused while the orphan lives, granted to a wa
 	expect(audit[0]!.note).toContain("contention");
 	const holderId = (await bot.conversation("test", "holder", context)).id;
 	expect((await bot.harness.snapshot(NativeProvenanceDoc, holderId, context))!.calls.find(c => c.kind === "process")!.phase).toBe("reconciled");
-}), 60_000);
+})), 60_000);
 
-test("contention unfences a proven-quiescent claim but never takes a still-valid lease from its holder", () => withBot(async (bot, dir, run) => withHeldProcess(dir, async (command, ready, release) => {
+test("contention preserves quiescence evidence but hands an idle holder's coordination to a successor", () => withBot(async (bot, dir, run) => withHeldProcess(dir, async (command, ready, release) => {
 	await run("holder", [["work_claim", { key: "owned:lease", intent: "long edit" }], ["bash", { command }]]);
 	await ready();
 	const original = (await claims(bot)).find(c => c.key === "owned:lease")!;
 	expect(original.quarantined).toBe(NATIVE);
 	await release();
-	const refused = await run("contender", [["work_claim", { key: "owned:lease", intent: "mine" }]]);
-	expect(refused).toContain("Conflict");
-	expect(refused).toMatch(/\d+m left/); // now an ordinary lease, shown with its TTL
-	const after = (await claims(bot)).find(c => c.key === "owned:lease")!;
-	expect(after).toMatchObject({ token: original.token, holder: original.holder });
+	await run("contender", [["work_claim", { key: "owned:lease", intent: "mine", wait_ms: 20_000 }]]);
+	const current = await claims(bot);
+	const after = current.find(c => c.token === original.token)!;
+	expect(after).toMatchObject({ holder: original.holder, coordinationEndedAt: expect.any(Number) });
 	expect(after.quarantined).toBeUndefined();
+	const successor = current.find(c => c.holder === "test:contender")!;
+	expect(successor.token).toBeGreaterThan(original.token);
 	expect((await bot.harness.snapshot(ClaimReconcileAuditDoc, context))!.entries[0]).toMatchObject({ actor: AUTO_RECONCILE_ACTOR, released: [], unfenced: [{ token: original.token }] });
-	// The holder's own release now frees it at once.
-	expect(await run("holder", [["work_release", { key: "owned:lease" }]])).toContain("Released owned:lease");
-	expect(await run("contender", [["work_claim", { key: "owned:lease", intent: "mine" }]])).toContain("Claimed owned:lease");
+	// Releasing the old holder never removes the successor's token.
+	await run("holder", [["work_release", { key: "owned:lease" }]]);
+	expect((await claims(bot)).some(c => c.token === successor.token)).toBe(true);
 })), 60_000);
 
-test("work_release reconciles its own proven-quiescent fence immediately", () => withBot(async (bot, dir, run) => withHeldProcess(dir, async (command, ready, release) => {
+test("work_release ends its lease and a successor progresses after native exit", () => withBot(async (bot, dir, run) => withHeldProcess(dir, async (command, ready, release) => {
 	await run("holder", [["work_claim", { key: "owned:self", intent: "edit" }], ["bash", { command }]]);
 	await ready();
 	expect((await claims(bot)).find(c => c.key === "owned:self")!.quarantined).toBe(NATIVE);
 	await release();
-	const text = await run("holder", [["work_release", { key: "owned:self" }]]);
-	expect(text).toContain("Released owned:self");
-	expect(await claims(bot)).toEqual([]);
+	await run("holder", [["work_release", { key: "owned:self" }]]);
+	await run("next", [["work_claim", { key: "owned:self", intent: "continue", wait_ms: 20_000 }]]);
+	expect((await claims(bot)).every(c => c.quarantined === undefined)).toBe(true);
+	expect((await claims(bot)).some(c => c.holder === "test:next" && c.coordinationEndedAt === undefined)).toBe(true);
 	expect((await bot.harness.snapshot(ClaimReconcileAuditDoc, context))!.entries[0]).toMatchObject({ actor: AUTO_RECONCILE_ACTOR });
 })), 60_000);
+
+function historicalClaim(token: number, quarantined = NATIVE): Claim {
+	return { key: "repo:auto-" + token, holder: "fixture:holder", token, intent: "fixture", acquiredAt: 1, expiresAt: 2, quarantined };
+}
+
+function recordedCall(taskId: string, nonce: string, tokens: Claim[], acquiredTokens: Claim[] = []): NativeCall {
+	return {
+		taskId, kind: "process", tokens, acquiredTokens, phase: "unknown",
+		processes: [
+			{ phase: "admitted", nonce, pid: null, startTime: null, controlled: false },
+			{ phase: "started", nonce, pid: 42, startTime: "fixture", controlled: false },
+		],
+	};
+}
+
+test("automatic discovery is read-only and follows owned and acquired tokens across journal pages", () => withBot(async bot => {
+	const owner = await bot.conversation("test", "owner", context);
+	const unrelated = await bot.conversation("test", "unrelated", context);
+	// Put the other claim's historical snapshot and the linking call on different pages.
+	await bot.harness.commit(async tx => {
+		for (let i = 0; i < 40; i++) await tx.createConversation({ ownership: { kind: "ownerless" } });
+	}, context);
+	const link = await bot.conversation("test", "link", context);
+	const nonNative = "UNKNOWN managed effect intent";
+	const seed = historicalClaim(10, nonNative);
+	const sibling = historicalClaim(11);
+	await bot.harness.commit(async tx => {
+		(await tx.doc(ClaimsDoc)).claims.push(seed, sibling);
+		(await tx.doc(OwnerClaimsDoc, owner.id)).claims.push({ claim: seed, runId: "r", nodeId: "n", runnerId: "fixture", attempt: 1 });
+		(await tx.doc(NativeProvenanceDoc, owner.id)).calls.push({ taskId: "old", kind: "process", tokens: [{ ...sibling, quarantined: nonNative }], phase: "settled" });
+		(await tx.doc(NativeProvenanceDoc, link.id)).calls.push(recordedCall("999911", "linked", [sibling], [seed]));
+		(await tx.doc(NativeProvenanceDoc, unrelated.id)).calls.push(recordedCall("999912", "unrelated", [{ ...seed, holder: "fixture:other-holder" }]));
+	}, context);
+	expect(await bot.harness.snapshot(OwnerClaimsDoc, link.id, context)).toBeUndefined();
+
+	const observations: string[] = [];
+	const result = await autoReconcile(bot.harness, [seed], "automated release", context, async started => {
+		observations.push((started as { nonce: string }).nonce);
+		return { state: "quiescent", evidence: "fixture" };
+	});
+	expect(result).toEqual({
+		released: [], unfenced: [],
+		blockers: [
+			'token 10: token 11 was earlier quarantined by "' + nonNative + '"',
+			"token 10: task 999911: task 999911 was not found",
+		],
+	});
+	expect(observations).toEqual(["linked"]);
+	expect(await bot.harness.snapshot(OwnerClaimsDoc, link.id, context)).toBeUndefined();
+	expect(await claims(bot)).toEqual([seed, sibling]);
+}));
+
+test("automatic discovery leaves release authority with the fresh exact closure and CAS", () => withBot(async (bot, _dir, run) => {
+	await run("terminal", []);
+	const conversation = await bot.conversation("test", "terminal", context);
+	const other = await bot.conversation("test", "new-link", context);
+	const seed = historicalClaim(20);
+	const sibling = historicalClaim(21);
+	const taskId = await bot.harness.commit(async tx => {
+		const tasks = await tx.scanTasks({ conversationId: conversation.id }, 100);
+		const terminal = tasks.items.find(task => task.state.status === "terminal");
+		if (!terminal) throw Error("fixture needs a completed task");
+		(await tx.doc(ClaimsDoc)).claims.push(seed, sibling);
+		(await tx.doc(NativeProvenanceDoc, conversation.id)).calls.push(recordedCall(String(terminal.id), "original", [seed]));
+		return String(terminal.id);
+	}, context);
+	let observations = 0;
+	const refused = await autoReconcile(bot.harness, [seed], "before concurrent link", context, async () => {
+		// Change the exact closure during authoritative evidence gathering, after discovery and before CAS.
+		if (++observations === 2) await bot.harness.commit(async tx => {
+			(await tx.doc(NativeProvenanceDoc, other.id)).calls.push(recordedCall(taskId, "new", [sibling], [seed]));
+		}, context);
+		return { state: "quiescent", evidence: "fixture" };
+	});
+	expect(refused).toEqual({ released: [], unfenced: [], blockers: ["token 20: claims or native journal changed after the evidence was gathered; inspect and retry"] });
+	expect(await claims(bot)).toEqual([seed, sibling]);
+	expect(await bot.harness.snapshot(ClaimReconcileAuditDoc, context)).toBeUndefined();
+
+	const granted = await autoReconcile(bot.harness, [seed], "after concurrent link", context, async () => ({ state: "quiescent", evidence: "fixture" }));
+	expect(granted).toEqual({ released: [seed, sibling], unfenced: [], blockers: [] });
+	expect(await claims(bot)).toEqual([]);
+	expect((await bot.harness.snapshot(ClaimReconcileAuditDoc, context))?.entries).toHaveLength(1);
+}));
 
 test("parallel native calls of one holder: the fence ends exactly when the last of them settles", () => withBot(async (bot) => {
 	// Real transactions over the real journal; the two calls model concurrently admitted bash calls. The second call's

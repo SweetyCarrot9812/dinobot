@@ -65,7 +65,9 @@ export class DaemonLifecycle {
 			const remaining = deadline - performance.now();
 			const result = await Promise.race([
 				settled,
-				remaining > 0 ? new Promise<Error>(resolve => { timer = setTimeout(() => resolve(expired), Math.ceil(remaining)); }) : Promise.resolve(expired),
+				// Even after expiry, let immediately settling cleanup report its actual
+				// result before the next timer turn. Pending work gets no fresh budget.
+				new Promise<Error>(resolve => { timer = setTimeout(() => resolve(expired), Math.max(0, Math.ceil(remaining))); }),
 			]);
 			if (timer !== undefined) clearTimeout(timer);
 			if (result) {

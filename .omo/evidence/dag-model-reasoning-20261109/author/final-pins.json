@@ -1,0 +1,51 @@
+{
+  "src/core/ui-contract.ts": {
+    "sha256": "5a0b96d65de72b3c5ef682d5b5be0003574a2a949259cdaf04b812cb05669211",
+    "bytes": 7897,
+    "crlf": 168,
+    "lf": 168,
+    "rawReconstructionMatches": true
+  },
+  "src/core/dag-view.ts": {
+    "sha256": "bde9793c6d3263e02fa1e44b04de9ef19edbffd11b280011d2173bbdc81541dd",
+    "bytes": 6239,
+    "crlf": 119,
+    "lf": 119,
+    "rawReconstructionMatches": true
+  },
+  "src/tui/panes/dag.ts": {
+    "sha256": "01e6b08914e0eb8b40a30502b8157e20ea4a2f383249ce4bf728abb79bf8c763",
+    "bytes": 34417,
+    "crlf": 639,
+    "lf": 639,
+    "rawReconstructionMatches": true
+  },
+  "src/tui/app.ts": {
+    "sha256": "f275b9eee2681cf35f17428385ccc9b665d4bdfc6a9ae52be330933691bdb703",
+    "bytes": 68310,
+    "crlf": 0,
+    "lf": 1459,
+    "rawReconstructionMatches": true
+  },
+  "test/dag-view.test.ts": {
+    "sha256": "00d707557890bb0853a5565736a354a1b14300e34dd862ea4c26f3fab8f0c91d",
+    "bytes": 10917,
+    "crlf": 214,
+    "lf": 214,
+    "rawReconstructionMatches": true
+  },
+  "test/tui-dag.test.ts": {
+    "sha256": "d6c41f61c57346869af22e094ba1e826bb47455c08be125d34799bf505e766e6",
+    "bytes": 45474,
+    "crlf": 701,
+    "lf": 701,
+    "rawReconstructionMatches": true
+  },
+  "test/tui-dag-screen.test.ts": {
+    "sha256": "d759d2a09e467eea13bb19efbd65df4692016b7d9bd6435560b2fd2a9b20d14c",
+    "bytes": 32071,
+    "crlf": 586,
+    "lf": 586,
+    "rawReconstructionMatches": true
+  }
+}

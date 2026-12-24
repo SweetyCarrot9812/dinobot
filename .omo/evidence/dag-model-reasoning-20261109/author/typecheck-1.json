@@ -1,0 +1,25 @@
+{
+  "mode": "typecheck",
+  "cwd": "C:\\Users\\tkand\\AppData\\Local\\Packages\\OpenAI.Codex_2p2nqsd0c76g0\\LocalCache\\Local\\dinobot\\source",
+  "command": [
+    "C:\\Users\\tkand\\AppData\\Local\\Packages\\OpenAI.Codex_2p2nqsd0c76g0\\LocalCache\\Local\\dinobot\\runtime\\bun-windows-x64-baseline\\bun.exe",
+    "C:\\Users\\tkand\\AppData\\Local\\Packages\\OpenAI.Codex_2p2nqsd0c76g0\\LocalCache\\Local\\dinobot\\source\\node_modules\\typescript\\bin\\tsc",
+    "--noEmit"
+  ],
+  "start": "2026-11-09T04:37:11.500415+00:00",
+  "memory": {
+    "at": "2026-11-09T04:37:11.500466+00:00",
+    "loadPercent": 84,
+    "totalBytes": 33834049536,
+    "availableBytes": 5096140800,
+    "usedPercent": 84.93783372109324
+  },
+  "runtime": "C:\\Users\\tkand\\AppData\\Local\\Packages\\OpenAI.Codex_2p2nqsd0c76g0\\LocalCache\\Local\\dinobot\\runtime\\bun-windows-x64-baseline\\bun.exe",
+  "runtimeSha256": "15277c59ccd6c6c20f8dc9716c2b59c1776320d606b6a8658f70be8799519ca4",
+  "runtimeVersion": "1.4.2",
+  "compilerSha256": "2219f428a7e55aaf1f7ad85b9b0f0cf5078aeb76ccc9a7c6036c92d48f492ffd",
+  "exit": 0,
+  "seconds": 7.343297399998846,
+  "end": "2026-11-09T04:37:19.135237+00:00",
+  "changedInputs": []
+}

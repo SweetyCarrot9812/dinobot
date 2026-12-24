@@ -75,6 +75,47 @@ test("large pending frame rejects subsequent pushes instead of accumulating sour
  await waiting; expect(stops).toBe(1);
 });
 
+test("overflow ends an HTTP subscription and reconnects for a fresh snapshot", async () => {
+ const encoder = new TextEncoder();
+ let connections = 0;
+ let stops = 0;
+ let first!: SseController;
+ const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(request) {
+  if (new URL(request.url).pathname === "/healthz") return new Response("ok");
+  const version = ++connections;
+  return new Response(sseStream({
+   start(c) {
+    c.enqueue(encoder.encode(`data: {"type":"snapshot","version":${version}}\n\n`));
+    if (version === 1) first = c;
+   },
+   cancel() { stops++; },
+  }, { maxQueuedBytes: 64, reconnectOnOverflow: true }), {
+   headers: { "content-type": "text/event-stream" },
+  });
+ }});
+ const abort = new AbortController();
+ const deadline = setTimeout(() => abort.abort(), 4000);
+ const seen: unknown[] = [];
+ try {
+  await new ApiClient(server.url).conversationEvents(1, event => {
+   seen.push(event);
+   if (seen.length === 1) {
+    first.enqueue(encoder.encode(`data: "${"x".repeat(256)}"\n\n`));
+    first.enqueue(encoder.encode('data: {"type":"stale"}\n\n'));
+   }
+   if (seen.length === 2) abort.abort();
+  }, abort.signal);
+  expect(seen).toEqual([{ type: "snapshot", version: 1 }, { type: "snapshot", version: 2 }]);
+  expect(connections).toBe(2);
+  expect(stops).toBeGreaterThanOrEqual(1);
+  expect(await (await fetch(new URL("/healthz", server.url))).text()).toBe("ok");
+ } finally {
+  clearTimeout(deadline);
+  abort.abort();
+  await server.stop(true);
+ }
+}, 5000);
+
 test("production thread and conversation routes recover full large transcript then deliver new entries", async () => {
  const dir = await mkdtemp(join(tmpdir(), "sse-large-"));
  const bot = await openBot({storage: await openNodeSqliteStorage(join(dir,"bot.sqlite")), models:createModels(), defaultModel:{provider:"unused",modelId:"unused"}, toolMode:"direct", plugins:[]}, context);

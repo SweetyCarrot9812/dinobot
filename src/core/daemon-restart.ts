@@ -1,5 +1,6 @@
 import { readFileSync } from "node:fs";
-import { readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { join } from "node:path";
 import { acquireDaemonLock, type DaemonLock, DaemonLockError } from "./daemon-lock.ts";
 
 /**
@@ -15,11 +16,50 @@ export const HANDOFF_ENV = "DINOBOT_RESTART_HANDOFF";
 export const HANDOFF_READY_MS = 60_000;
 export const HANDOFF_LOCK_MS = 60_000;
 
+/** Minimum spacing before the next accepted restart once a restarted daemon is ready. Persisted across
+ * the handoff so the successor enforces it too: a retrying or broken caller cannot flap the daemon
+ * faster than this. */
+export const RESTART_COOLDOWN_MS = 60_000;
+const RESTART_STAMP_NAME = "last-restart";
+
+export function restartStampPath(dataDir: string): string {
+	return join(dataDir, ".restart", RESTART_STAMP_NAME);
+}
+
+/** Milliseconds before another restart may be accepted; 0 when the last one is old enough or unknown. */
+export async function restartCooldownRemaining(
+	dataDir: string,
+	options: { now?: () => number; readFile?: (path: string) => Promise<string> } = {},
+): Promise<number> {
+	const now = (options.now ?? Date.now)();
+	try {
+		const stamped = Number((await (options.readFile ?? ((path: string) => readFile(path, "utf8")))(restartStampPath(dataDir))).trim());
+		if (!Number.isSafeInteger(stamped) || stamped < 0 || stamped > now) return 0;
+		return Math.max(0, RESTART_COOLDOWN_MS - (now - stamped));
+	} catch {
+		return 0;
+	}
+}
+
+/** Records an accepted restart. Never rejects: a restart must not fail because its throttle stamp could not be written. */
+export async function recordRestart(dataDir: string, now: () => number = Date.now): Promise<void> {
+	try {
+		await mkdir(join(dataDir, ".restart"), { recursive: true });
+		await writeFile(restartStampPath(dataDir), String(now()), { mode: 0o600 });
+	} catch { /* throttling is best-effort */ }
+}
+
+/** True when `main` is the embedded entry of a `bun build --compile` binary: `/$bunfs/` on POSIX,
+ * `<drive>:\\~BUN\\` on Windows. Compiled binaries are re-run by their own path, never `bun <main>`. */
+export function isCompiledBinaryMain(main: string): boolean {
+	return main.startsWith("/$bunfs/") || /^[A-Za-z]:[\\/]~BUN[\\/]/.test(main);
+}
+
 export type Supervisor = { readonly kind: "systemd" | "launchd" | "container"; readonly unit?: string };
 
 export type RestartResult =
 	| { readonly status: "restarting"; readonly successorPid: number; readonly busy: readonly string[] }
-	| { readonly status: "refused"; readonly error: "pid" | "stopping" | "supervised"; readonly supervisor?: Supervisor }
+	| { readonly status: "refused"; readonly error: "pid" | "stopping" | "supervised" | "cooldown"; readonly supervisor?: Supervisor; readonly retryAfterMs?: number }
 	| { readonly status: "failed"; readonly error: "successor"; readonly detail: string };
 
 /**
@@ -74,6 +114,7 @@ function systemdMainPid(unit: string, user: boolean): number | undefined {
 export type SuccessorStart =
 	| { readonly ok: true; readonly pid: number }
 	| { readonly ok: false; readonly error: "supervised"; readonly supervisor: Supervisor }
+	| { readonly ok: false; readonly error: "cooldown"; readonly retryAfterMs: number }
 	| { readonly ok: false; readonly error: "successor"; readonly detail: string };
 
 export type SuccessorOptions = {
@@ -139,7 +180,7 @@ export async function takeOverDaemonLock(
 
 /** argv that restarts this daemon: the same program and arguments, with the default command made explicit. */
 export function successorArgv(execPath: string, main: string, argv: readonly string[], command: string | undefined): string[] {
-	const program = main.startsWith("/$bunfs/") ? [execPath] : [execPath, argv[1] ?? main];
+	const program = isCompiledBinaryMain(main) ? [execPath] : [execPath, argv[1] ?? main];
 	const args = argv.slice(2);
 	return [...program, ...(command === undefined ? ["serve"] : []), ...args];
 }

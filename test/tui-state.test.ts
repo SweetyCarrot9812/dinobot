@@ -82,6 +82,29 @@ test("thinking deltas stream into a thinking block that closes when the answer t
 	expect(data.run?.phase).toBe("responding");
 });
 
+test("toolcall deltas stream into arguments before execution starts", () => {
+	const data = createChatData();
+	reduceEvent(data, { type: "run_start", inputs: [] }, 1_000);
+	reduceEvent(data, { type: "message_update", usage, changes: [{ type: "toolcall_start", contentIndex: 0, block: { type: "toolCall", id: "a1", name: "ask", arguments: { question: "", options: [""] } } }] }, 1_100);
+	const before = data.blocks[0]?.version;
+	reduceEvent(data, { type: "message_update", usage, changes: [{ type: "toolcall_delta", contentIndex: 0, path: ["question"], delta: "첫 번째 결정은 " }] }, 1_200);
+	reduceEvent(data, { type: "message_update", usage, changes: [{ type: "toolcall_delta", contentIndex: 0, path: ["question"], delta: "무엇인가요?" }] }, 1_300);
+	reduceEvent(data, { type: "message_update", usage, changes: [{ type: "toolcall_delta", contentIndex: 0, path: ["options", 0], delta: "첫째" }] }, 1_400);
+
+	const block = data.blocks[0];
+	expect(block).toMatchObject({ kind: "tool", callId: "a1", name: "ask", args: { question: "첫 번째 결정은 무엇인가요?", options: ["첫째"] } });
+	expect(block?.version).toBeGreaterThan(before ?? Number.NaN);
+});
+
+test("non-final whole messages update streaming tool arguments", () => {
+	const data = createChatData();
+	reduceEvent(data, { type: "run_start", inputs: [] }, 1_000);
+	reduceEvent(data, { type: "message_update", usage, changes: [{ type: "toolcall_start", contentIndex: 0, block: { type: "toolCall", id: "a1", name: "ask", arguments: { question: "" } } }] }, 1_100);
+	reduceEvent(data, { type: "message_update", usage, changes: [{ type: "message", message: assistant([{ type: "toolCall", id: "a1", name: "ask", arguments: { question: "전체 메시지 갱신 질문" } }], "toolUse") }] }, 1_200);
+
+	expect(data.blocks[0]).toMatchObject({ kind: "tool", callId: "a1", name: "ask", args: { question: "전체 메시지 갱신 질문" } });
+});
+
 test("todo_write never shows as a tool block; its successful result becomes the current todo list", () => {
 	const todos = [{ id: "a", content: "read files", status: "completed" as const }, { id: "b", content: "write summary", status: "in_progress" as const }];
 	const data = feed([
@@ -261,6 +284,93 @@ test("a turn sent before any login reads as a /login hint, not an error; other m
 	ingestEntry(data, entry(2, "429 rate limited"), 2);
 	const notices = data.blocks.flatMap((block) => (block.kind === "notice" ? [[block.level, block.text]] : []));
 	expect(notices).toEqual([["info", "Not signed in to anthropic yet. Run /login to connect it, then send again."], ["error", "429 rate limited"]]);
+});
+
+test("an automatically retried model error never becomes a red notice in pi-durable event order", () => {
+	const data = createChatData();
+	const failed = assistant([], "error");
+	failed.errorMessage = "devin/swe-2-1 request timed out: no response data for 300s";
+	reduceEvent(data, { type: "run_start", inputs: [] }, 1_000);
+	reduceEvent(data, { type: "auto_retry_start", attempt: 1, at: 5_000, errorMessage: failed.errorMessage }, 1_100);
+	expect(data.blocks.some((block) => block.kind === "notice")).toBe(false);
+	reduceEvent(data, { type: "message_start", message: failed }, 1_150);
+	expect(data.blocks.some((block) => block.kind === "notice")).toBe(false);
+
+	reduceEvent(data, { type: "message_end", entry: entry("pi.assistant", failed) }, 1_200);
+	expect(data.blocks.at(-1)).toMatchObject({ kind: "notice", level: "info", text: `Model error; retrying automatically: ${failed.errorMessage}` });
+});
+
+test("a retried model error with streamed content stays muted through message_end", () => {
+	const data = createChatData();
+	const failed = assistant([{ type: "text", text: "partial answer" }], "error");
+	failed.errorMessage = "socket closed";
+	reduceEvent(data, { type: "run_start", inputs: [] }, 1_000);
+	reduceEvent(data, { type: "auto_retry_start", attempt: 1, at: 5_000, errorMessage: failed.errorMessage }, 1_100);
+	reduceEvent(data, { type: "message_start", message: failed }, 1_150);
+	reduceEvent(data, { type: "message_end", entry: entry("pi.assistant", failed) }, 1_200);
+
+	expect(data.blocks.at(-1)).toMatchObject({ kind: "notice", level: "info", text: `Model error; retrying automatically: ${failed.errorMessage}` });
+});
+
+test("a later same-text model error after retry end remains a terminal red notice", () => {
+	const data = createChatData();
+	const errorMessage = "devin/swe-2-1 request timed out: no response data for 300s";
+	const first = assistant([], "error");
+	first.errorMessage = errorMessage;
+	const terminal = assistant([], "error");
+	terminal.errorMessage = errorMessage;
+	reduceEvent(data, { type: "run_start", inputs: [] }, 1_000);
+	reduceEvent(data, { type: "auto_retry_start", attempt: 1, at: 5_000, errorMessage }, 1_100);
+	reduceEvent(data, { type: "message_start", message: first }, 1_150);
+	reduceEvent(data, { type: "message_end", entry: entry("pi.assistant", first) }, 1_200);
+	reduceEvent(data, { type: "auto_retry_end", attempt: 1 }, 5_000);
+	reduceEvent(data, { type: "message_start", message: terminal }, 6_000);
+	reduceEvent(data, { type: "message_end", entry: entry("pi.assistant", terminal) }, 6_100);
+
+	expect(data.blocks.at(-1)).toMatchObject({ kind: "notice", level: "error", text: errorMessage });
+});
+
+test("an unlabeled model error is muted when retry carries no error text", () => {
+	const data = createChatData();
+	const failed = assistant([], "error");
+	reduceEvent(data, { type: "run_start", inputs: [] }, 1_000);
+	reduceEvent(data, { type: "auto_retry_start", attempt: 1, at: 5_000, errorMessage: "" }, 1_100);
+	reduceEvent(data, { type: "message_start", message: failed }, 1_150);
+	reduceEvent(data, { type: "message_end", entry: entry("pi.assistant", failed) }, 1_200);
+	expect(data.blocks.at(-1)).toMatchObject({ kind: "notice", level: "info", text: "Model error; retrying automatically: model error" });
+});
+
+test("a snapshot taken during retry backoff also downgrades the retried model error", () => {
+	const failed = assistant([], "error");
+	failed.errorMessage = "socket closed";
+	const data = feed([{
+		type: "snapshot",
+		entries: [entry("pi.assistant", failed)],
+		run: { inputs: [] },
+		generation: { attempt: 1, retry: { at: 5_000, error: failed.errorMessage } },
+		tools: [], compactions: [], inbox: [], agent: {}, usage: { models: {}, tools: {} },
+	}]);
+	expect(data.blocks.at(-1)).toMatchObject({ kind: "notice", level: "info", text: `Model error; retrying automatically: ${failed.errorMessage}` });
+});
+
+test("a snapshot with repeated same-text errors retries only the latest matching error", () => {
+	const errorMessage = "devin/swe-2-1 request timed out: no response data for 300s";
+	const older = assistant([], "error");
+	older.errorMessage = errorMessage;
+	const current = assistant([], "error");
+	current.errorMessage = errorMessage;
+	const data = feed([{
+		type: "snapshot",
+		entries: [entry("pi.assistant", older), entry("pi.assistant", current)],
+		run: { inputs: [] },
+		generation: { attempt: 2, retry: { at: 5_000, error: errorMessage } },
+		tools: [], compactions: [], inbox: [], agent: {}, usage: { models: {}, tools: {} },
+	}]);
+	const notices = data.blocks.flatMap((block) => (block.kind === "notice" ? [{ level: block.level, text: block.text }] : []));
+	expect(notices).toEqual([
+		{ level: "error", text: errorMessage },
+		{ level: "info", text: `Model error; retrying automatically: ${errorMessage}` },
+	]);
 });
 
 test("text already carried by message_start stays on screen while later deltas stream in (report 8912da0e)", () => {

@@ -148,6 +148,67 @@ describe("mcp plugin", () => {
 		expect((result as string[])[0]).toContain('server "broken"');
 	});
 
+	test("an unavailable optional HTTP server keeps required tools", async () => {
+		const probe = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response() });
+		const port = probe.port;
+		await probe.stop(true);
+		const plugin = await load({
+			fixture: stdioServer,
+			offline: { type: "http", url: `http://127.0.0.1:${port}/mcp`, optional: true },
+		});
+		if (Array.isArray(plugin)) throw new Error(plugin.join("\n"));
+		expect(plugin.tools.map((tool) => tool.name)).toEqual(["mcp_fixture_add"]);
+	});
+
+	test("a healthy optional HTTP server exposes callable tools", async () => {
+		const plugin = await load({ remote: { type: "http", url: httpUrl, optional: true } });
+		if (Array.isArray(plugin)) throw new Error(plugin.join("\n"));
+		const add = plugin.tools.find((tool) => tool.name === "mcp_remote_add");
+		expect(await add?.execute({ a: 40, b: 2 }, {})).toBe("42");
+	});
+
+	test("a required HTTP server still fails startup", async () => {
+		const probe = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response() });
+		const port = probe.port;
+		await probe.stop(true);
+		const result = await load({ offline: { type: "http", url: `http://127.0.0.1:${port}/mcp` } });
+		expect(Array.isArray(result)).toBe(true);
+		expect((result as string[])[0]).toContain('server "offline"');
+	});
+
+	test.each(["notifications/initialized", "tools/list"])("an optional server stalled at %s does not block startup", async (stalledMethod) => {
+		let stalledPhaseSeen = false;
+		const server = Bun.serve({
+			hostname: "127.0.0.1", port: 0,
+			fetch: async (request) => {
+				if (request.method !== "POST") return new Response(null, { status: 405 });
+				const message = await request.json() as { method: string; id?: number };
+				if (message.method === "initialize") return Response.json({
+					jsonrpc: "2.0", id: message.id,
+					result: { protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "stall", version: "1" } },
+				});
+				if (message.method === stalledMethod) {
+					stalledPhaseSeen = true;
+					await new Promise<void>((resolve) => request.signal.addEventListener("abort", () => resolve(), { once: true }));
+				}
+				return new Response(null, { status: 202 });
+			},
+		});
+		try {
+			const started = Date.now();
+			const plugin = await load({
+				fixture: stdioServer,
+				stall: { type: "http", url: `http://127.0.0.1:${server.port}/mcp`, optional: true },
+			});
+			expect(stalledPhaseSeen).toBe(true);
+			expect(Date.now() - started).toBeLessThan(4_500);
+			if (Array.isArray(plugin)) throw new Error(plugin.join("\n"));
+			expect(plugin.tools.map((tool) => tool.name)).toEqual(["mcp_fixture_add"]);
+		} finally {
+			await server.stop(true);
+		}
+	}, 8_000);
+
 	test("expands ${VAR} from the environment", async () => {
 		process.env.MCP_TEST_ARG = fixture;
 		try {

@@ -5,6 +5,7 @@ import os from "node:os";
 import { delimiter, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { Database } from "bun:sqlite";
 import { Value } from "typebox/value";
+import { isCompiledBinaryMain } from "../core/daemon-restart.ts";
 import { readPrivateFile } from "../telegram-private-files/index.ts";
 import { DEFAULT_REPORT_URL } from "./consent.ts";
 import { redactValue, type RedactionCounts } from "./redact.ts";
@@ -341,7 +342,7 @@ async function systemSection(dataDir: string): Promise<unknown> {
 
 const PROXY_VARS = ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "all_proxy", "no_proxy"];
 
-const compiledBinary = () => Bun.main.startsWith("/$bunfs/") || /^[A-Z]:[\\/]~BUN[\\/]/i.test(Bun.main);
+const compiledBinary = () => isCompiledBinaryMain(Bun.main);
 
 function runtimeSection(): unknown {
 	const shell = process.env.SHELL ?? process.env.ComSpec;

@@ -11,6 +11,7 @@ import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite
 import { LinkDoc } from "../src/core/ask.ts";
 import { type Bot, openBot } from "../src/core/bot.ts";
 import { GoalDoc } from "../src/core/goal.ts";
+import { compactSchema } from "../src/core/schema-compact.ts";
 import { goalExtension } from "../src/extensions/goal.ts";
 import type { ToolMode } from "../src/core/toolmode.ts";
 
@@ -103,6 +104,21 @@ test("codemode reaches the goal tools through tools.goal_*", async () => {
 	const read = await call(target, "goal_read", {}, "codemode-only");
 	expect(textOf(read)).toContain("Ship the checkout latency fix");
 	expect((await target.bot.harness.snapshot(GoalDoc, target.conversation.id, context))?.goal?.revision).toBe(1);
+});
+
+test("the model-visible goal_set schema carries the criterion id contract", () => {
+	const tool = goalExtension().tools!.find((item) => item.name === "goal_set")!;
+	const parameters = compactSchema(tool.parameters as Parameters<typeof compactSchema>[0]) as {
+		properties?: { criteria?: { items?: { properties?: { id?: Record<string, unknown> } } } };
+	};
+	const id = parameters.properties?.criteria?.items?.properties?.id;
+	expect(id).toMatchObject({
+		type: "string",
+		minLength: 1,
+		maxLength: 40,
+		pattern: "^[a-z0-9][a-z0-9-]{0,39}$",
+	});
+	expect(String(id?.description)).toContain("lowercase letters, digits and hyphens");
 });
 
 const invalid: [string, JsonObject[], string][] = [
@@ -208,5 +224,9 @@ test("goal guidance is always present and an unset goal renders a goal_set remin
 	await (await target.conversation.submit({ type: "input", content: "hello" }, context)).wait(context);
 	const sections = (seen?.messages ?? []).flatMap((message) => (message.role === "system" ? Object.keys((message as { sections?: object }).sections ?? {}) : []));
 	expect(sections).toContain("goal_guidance");
+	const guidance = (seen?.messages ?? []).filter((message) => message.role === "system").map((message) => JSON.stringify(message)).join("\n");
+	expect(guidance).toContain("whole requested scope");
+	expect(guidance).toContain("milestones, not terminal goals");
+	expect(guidance).toContain("continue automatically without asking whether to continue");
 	expect(goalSection(seen?.messages ?? [])).toContain("No goal is set for this conversation.");
 });

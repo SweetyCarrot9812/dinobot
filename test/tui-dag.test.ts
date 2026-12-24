@@ -3,9 +3,48 @@ import { stripTerminalSequences, visibleWidth } from "@earendil-works/pi-tui";
 import type { RunStatus } from "../src/core/dag.ts";
 import type { NodeKind } from "../src/core/plan.ts";
 import type { DagNodeState, DagNodeView, DagView, ResearchView, SubagentProgress } from "../src/core/ui-contract.ts";
-import { type DagDisplayState, type DagLive, DagPane, dagBudget, dagLines, dagTitle, displayState, type FoldItem, foldRows, researchSummary } from "../src/tui/panes/dag.ts";
+import { type DagDisplayState, type DagLive, DagPane, dagBudget, dagLines, dagTitle, dagModelText, displayState, type FoldItem, foldRows, researchSummary } from "../src/tui/panes/dag.ts";
 import type { AskView } from "../src/tui/state.ts";
 import { bold, brailleSpinner, color, spacing, type Style } from "../src/tui/theme.ts";
+
+test("DAG model labels distinguish planned settings, unresolved inheritance and non-model executors", () => {
+	for (const state of ["pending", "running", "succeeded"] as const) {
+		const explicit = node({ id: "author", route: "provider/model", reasoning: "high", state });
+		expect(dagModelText(explicit)).toBe("model (plan): provider/model · reasoning (plan): high · actual execution: unknown");
+	}
+	expect(dagModelText(node({ id: "off", reasoning: "off" }))).toContain("reasoning (plan): off");
+	for (const route of [undefined, "inherit", ""] as const) {
+		const inherited = node({ id: "inherited", ...(route === undefined ? {} : { route }) });
+		expect(dagModelText(inherited)).toBe("model (plan): inherited (value unknown) · reasoning (plan): inherited (value unknown) · actual execution: unknown");
+	}
+	for (const executor of ["check", "orchestrator"] as const) {
+		const nonModel = node({ id: executor, executor, route: "ignored/model", reasoning: "max" });
+		expect(dagModelText(nonModel)).toBe(`model/reasoning: n/a (${executor}, no model child)`);
+	}
+	expect(dagModelText(node({ id: "ask", kind: "ask" }))).toContain("n/a (orchestrator");
+	expect(dagModelText(node({ id: "check", kind: "verify", handle: "check:suite" }))).toContain("n/a (check");
+});
+
+test("compact model settings survive long titles, render before dispatch and stay width-bounded and terminal-safe", () => {
+	const explicit = node({ id: "author", kind: "delegate", executor: "subagent", route: "provider/model", reasoning: "high", title: "a".repeat(200) });
+	const inherited = node({ id: "inherit", executor: "subagent" });
+	const fixture = view("running", [explicit, inherited]);
+	const wide = dagLines(fixture, 140, 3, live()).map(plain);
+	expect(wide[1]).toContain("plan model: provider/model · reasoning: high");
+	expect(wide[1]).toContain("pending");
+	expect(wide[2]).toContain("plan model: inherit/? · reasoning: inherit/?");
+	const hostile = node({ id: "unsafe", executor: "subagent", route: "provider/\x1b]2;title\x07\x1b[31m模".repeat(20) + "\n\x00\x08\u202e", reasoning: "off" });
+	const cleanText = dagModelText(hostile);
+	expect(cleanText).not.toMatch(/[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/);
+	for (let width = 4; width <= 180; width++) {
+		const lines = dagLines(view("running", [explicit, inherited, hostile]), width, 3, live());
+		expect(lines).toHaveLength(4);
+		for (const line of lines) {
+			expect(visibleWidth(line)).toBe(width);
+			expect(stripTerminalSequences(line)).not.toMatch(/[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/);
+		}
+	}
+});
 
 const NOW = 1_700_000_000_000;
 const research = (overrides: Partial<ResearchView> = {}): ResearchView => ({

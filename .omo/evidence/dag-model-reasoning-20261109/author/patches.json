@@ -1,0 +1,50 @@
+{
+  "src/core/ui-contract.ts": [
+    {
+      "old": "import type { NodeKind } from \"./plan.ts\";",
+      "new": "import type { NodeKind, PlanNode } from \"./plan.ts\";"
+    },
+    {
+      "old": "\tkind: NodeKind;\n\t/** First non-empty line",
+      "new": "\tkind: NodeKind;\n\t/** Plan configuration only, never proof of the provider/model or effort actually used. Omitted/inherit stays unresolved. */\n\troute?: string;\n\treasoning?: PlanNode[\"reasoning\"];\n\t/** Planned dispatch path, including checks and asks that do not spawn a model. Optional for older servers. */\n\texecutor?: \"subagent\" | \"check\" | \"orchestrator\";\n\t/** First non-empty line"
+    }
+  ],
+  "src/core/dag-view.ts": [
+    {
+      "old": "\t\t\tkind: node.kind,\n\t\t\ttitle:",
+      "new": "\t\t\tkind: node.kind,\n\t\t\t...(node.route === undefined ? {} : { route: node.route }),\n\t\t\t...(node.reasoning === undefined ? {} : { reasoning: node.reasoning }),\n\t\t\texecutor: node.kind === \"ask\" ? \"orchestrator\" : node.kind === \"verify\" && node.post?.some((p) => p.kind === \"check\") ? \"check\" : \"subagent\",\n\t\t\ttitle:"
+    }
+  ],
+  "src/tui/panes/dag.ts": [
+    {
+      "old": "const ORCHESTRATOR = \"orchestrator\";",
+      "new": "const ORCHESTRATOR = \"orchestrator\";\n\n/** Configuration, not execution telemetry. Old projections may not identify a pending verifier's executor. */\nexport function dagModelText(node: DagNodeView, compact = false): string {\n\tconst executor = node.executor ?? (node.kind === \"ask\" || node.handle === ORCHESTRATOR ? \"orchestrator\" : node.handle === \"check\" || node.handle?.startsWith(\"check:\") ? \"check\" : undefined);\n\tif (executor === \"orchestrator\" || executor === \"check\") return `model/reasoning: n/a (${executor}, no model child)`;\n\tconst route = researchText(node.route ?? \"\");\n\tconst inherited = route === \"\" || route === \"inherit\";\n\tconst model = inherited ? (compact ? \"inherit/?\" : \"inherited (value unknown)\") : route;\n\tconst reasoning = node.reasoning === undefined ? (compact ? \"inherit/?\" : \"inherited (value unknown)\") : researchText(node.reasoning);\n\tif (compact) return `plan model: ${fit(model, 28)} · reasoning: ${fit(reasoning, 16)}`;\n\treturn `model (plan): ${model} · reasoning (plan): ${reasoning} · actual execution: unknown`;\n}"
+    },
+    {
+      "old": "\t\tif (node.title !== \"\" && !row.place(node.title, faded ? color.grayBright : color.textSecondary)) return false;",
+      "new": "\t\t// Keep configured settings ahead of a potentially long title. Old-server rows retain their layout.\n\t\tif ((node.executor === \"subagent\" || node.route !== undefined || node.reasoning !== undefined) && !row.place(dagModelText(node, true), color.gray)) return false;\n\t\tif (node.title !== \"\" && !row.place(node.title, faded ? color.grayBright : color.textSecondary)) return false;"
+    }
+  ],
+  "src/tui/app.ts": [
+    {
+      "old": "import { displayState } from \"./panes/dag.ts\";",
+      "new": "import { dagModelText, displayState } from \"./panes/dag.ts\";"
+    },
+    {
+      "old": "\t\t\t\tconst parts = [node.kind, `attempt ${node.attempt}/${node.maxAttempts}`];",
+      "new": "\t\t\t\tconst parts = [node.kind, dagModelText(node), `attempt ${node.attempt}/${node.maxAttempts}`];"
+    },
+    {
+      "old": "description: parts.join(\" · \"), group: `Wave ${node.level + 1}`",
+      "new": "description: parts.map(researchText).join(\" · \"), group: `Wave ${node.level + 1}`"
+    },
+    {
+      "old": "label: `${word} · ${node.id} · ${node.title}`",
+      "new": "label: researchText(`${word} · ${node.id} · ${node.title}`)"
+    },
+    {
+      "old": "\t\t\tonCancel: () => this.closeDagPicker?.(),\n\t\t}, () => this.screen.size());",
+      "new": "\t\t\tonCancel: () => this.closeDagPicker?.(),\n\t\t\tonKey: (key) => {\n\t\t\t\tif (!matchesKey(key, \"ctrl+d\")) return false;\n\t\t\t\tconst node = this.state.data.dag?.nodes.find((candidate) => candidate.id === picker.selected?.id);\n\t\t\t\tif (node) {\n\t\t\t\t\tthis.closeDagPicker?.();\n\t\t\t\t\tthis.state.notice(`node ${researchText(node.id)}\\n${dagModelText(node)}`);\n\t\t\t\t}\n\t\t\t\treturn true;\n\t\t\t},\n\t\t}, () => this.screen.size(), { hints: [\"↑↓ navigate\", \"enter open node\", \"ctrl+d model/reasoning\", \"esc close\", \"type to filter\"] });"
+    }
+  ]
+}

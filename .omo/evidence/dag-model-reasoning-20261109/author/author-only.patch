@@ -1,0 +1,276 @@
+--- preimage/src/core/ui-contract.ts
++++ current/src/core/ui-contract.ts
+@@ -1,6 +1,6 @@
+ import type { AgentEvent, SnapshotEvent } from "@earendil-works/pi-durable";
+ import type { RunStatus } from "./dag.ts";
+-import type { NodeKind } from "./plan.ts";
++import type { NodeKind, PlanNode } from "./plan.ts";
+ import type { WorkflowStatus } from "./verification.ts";
+ export type { PlanCheck, PlanRequirement, PlanState, WorkPlan, WorkflowStatus } from "./verification.ts";
+ 
+@@ -76,6 +76,11 @@
+ export type DagNodeView = {
+ 	id: string;
+ 	kind: NodeKind;
++	/** Plan configuration only, never proof of the provider/model or effort actually used. Omitted/inherit stays unresolved. */
++	route?: string;
++	reasoning?: PlanNode["reasoning"];
++	/** Planned dispatch path, including checks and asks that do not spawn a model. Optional for older servers. */
++	executor?: "subagent" | "check" | "orchestrator";
+ 	/** First non-empty line of the node description, at most 120 columns; empty when there is none. */
+ 	title: string;
+ 	/** `ready` is derived: pending and in the executor frontier (what the next dag_step dispatches). */
+--- preimage/src/core/dag-view.ts
++++ current/src/core/dag-view.ts
+@@ -84,6 +84,9 @@
+ 		return {
+ 			id,
+ 			kind: node.kind,
++			...(node.route === undefined ? {} : { route: node.route }),
++			...(node.reasoning === undefined ? {} : { reasoning: node.reasoning }),
++			executor: node.kind === "ask" ? "orchestrator" : node.kind === "verify" && node.post?.some((p) => p.kind === "check") ? "check" : "subagent",
+ 			title: firstLine(node.description, TITLE_CHARS),
+ 			state: stateOf(run, id, ready),
+ 			level: layout.level[id]!,
+--- preimage/src/tui/panes/dag.ts
++++ current/src/tui/panes/dag.ts
+@@ -310,6 +310,18 @@
+ 
+ const ORCHESTRATOR = "orchestrator";
+ 
++/** Configuration, not execution telemetry. Old projections may not identify a pending verifier's executor. */
++export function dagModelText(node: DagNodeView, compact = false): string {
++	const executor = node.executor ?? (node.kind === "ask" || node.handle === ORCHESTRATOR ? "orchestrator" : node.handle === "check" || node.handle?.startsWith("check:") ? "check" : undefined);
++	if (executor === "orchestrator" || executor === "check") return `model/reasoning: n/a (${executor}, no model child)`;
++	const route = researchText(node.route ?? "");
++	const inherited = route === "" || route === "inherit";
++	const model = inherited ? (compact ? "inherit/?" : "inherited (value unknown)") : route;
++	const reasoning = node.reasoning === undefined ? (compact ? "inherit/?" : "inherited (value unknown)") : researchText(node.reasoning);
++	if (compact) return `plan model: ${fit(model, 28)} · reasoning: ${fit(reasoning, 16)}`;
++	return `model (plan): ${model} · reasoning (plan): ${reasoning} · actual execution: unknown`;
++}
++
+ function metaText(view: DagView, node: DagNodeView, state: DagDisplayState, live: DagLive): string {
+ 	const child = childOf(node, live);
+ 	switch (state) {
+@@ -368,6 +380,8 @@
+ 		if (!row.place(node.id, name)) return false;
+ 		const padding = " ".repeat(Math.max(0, idColumns - visibleWidth(node.id)));
+ 		if (padding !== "" && row.fits(`${padding}${GAP}`)) row.add(padding);
++		// Keep configured settings ahead of a potentially long title. Old-server rows retain their layout.
++		if ((node.executor === "subagent" || node.route !== undefined || node.reasoning !== undefined) && !row.place(dagModelText(node, true), color.gray)) return false;
+ 		if (node.title !== "" && !row.place(node.title, faded ? color.grayBright : color.textSecondary)) return false;
+ 		if (node.parents.length > 0) {
+ 			const deps = depsText(view, node, row.room - GAP.length);
+--- preimage/src/tui/app.ts
++++ current/src/tui/app.ts
+@@ -18,7 +18,7 @@
+ import { MODAL_MARGIN, modalOverlayOptions, type OverlaySize } from "./modal.ts";
+ import { activityLabel } from "./blocks/subagents.ts";
+ import { Picker, PICKER_HINTS } from "./picker.ts";
+-import { displayState } from "./panes/dag.ts";
++import { dagModelText, displayState } from "./panes/dag.ts";
+ import { SessionsPicker } from "./panes/sessions.ts";
+ import { chooseTheme, FileTuiPreferences, resolveIconSet, type TuiPreferencesStore } from "./preferences.ts";
+ import { gateKey } from "./key-gate.ts";
+@@ -1342,10 +1342,10 @@
+ 				const word = wordOf(node);
+ 				const child = node.handle === undefined ? undefined : this.state.data.subagents.get(node.handle);
+ 				const detail = (child === undefined ? "" : activityLabel(child)) || node.error || node.result || "";
+-				const parts = [node.kind, `attempt ${node.attempt}/${node.maxAttempts}`];
++				const parts = [node.kind, dagModelText(node), `attempt ${node.attempt}/${node.maxAttempts}`];
+ 				if (node.directParents.length > 0) parts.push(`<- ${node.directParents.map((id) => { const parent = byId.get(id); return parent === undefined ? id : `${id} ${wordOf(parent)}`; }).join(", ")}`);
+ 				if (detail !== "") parts.push(detail);
+-				return { id: node.id, label: `${word} · ${node.id} · ${node.title}`, description: parts.join(" · "), group: `Wave ${node.level + 1}` };
++				return { id: node.id, label: researchText(`${word} · ${node.id} · ${node.title}`), description: parts.map(researchText).join(" · "), group: `Wave ${node.level + 1}` };
+ 			});
+ 			return [...(dag.research ? researchPickerOptions(dag.research) : []), ...nodes];
+ 		};
+@@ -1372,7 +1372,16 @@
+ 				else this.state.notice(`node ${id} has no conversation`);
+ 			},
+ 			onCancel: () => this.closeDagPicker?.(),
+-		}, () => this.screen.size());
++			onKey: (key) => {
++				if (!matchesKey(key, "ctrl+d")) return false;
++				const node = this.state.data.dag?.nodes.find((candidate) => candidate.id === picker.selected?.id);
++				if (node) {
++					this.closeDagPicker?.();
++					this.state.notice(`node ${researchText(node.id)}\n${dagModelText(node)}`);
++				}
++				return true;
++			},
++		}, () => this.screen.size(), { hints: ["↑↓ navigate", "enter open node", "ctrl+d model/reasoning", "esc close", "type to filter"] });
+ 		let versions = `${this.state.data.dagVersion}:${this.state.data.subagentsVersion}`;
+ 		const unsubscribe = this.state.subscribe(() => {
+ 			const next = `${this.state.data.dagVersion}:${this.state.data.subagentsVersion}`;
+--- preimage/test/dag-view.test.ts
++++ current/test/dag-view.test.ts
+@@ -43,6 +43,28 @@
+ 	for (const id of ids) visit(id);
+ 	return memo;
+ }
++
++test("node model/reasoning projection preserves plan settings across pending and settled states without inventing observations", () => {
++	const plan = randomPlan(1, 3, 0);
++	Object.assign(plan.nodes[0]!, { route: "provider/model", reasoning: "high" });
++	Object.assign(plan.nodes[1]!, { route: "inherit", reasoning: "off" });
++	plan.nodes.push({ id: "ask", kind: "ask", route: "ignored/model", reasoning: "max" });
++	plan.nodes.find((n) => n.id === "v")!.post = [{ kind: "check", id: "suite" }];
++	const run = createRun("model-view", plan, 0);
++	expect(run.status).toBe("running");
++	const pending = dagView(run);
++	expect(pending.nodes.find((n) => n.id === "n0")).toMatchObject({ route: "provider/model", reasoning: "high", executor: "subagent", attempt: 0 });
++	expect(pending.nodes.find((n) => n.id === "n1")).toMatchObject({ route: "inherit", reasoning: "off" });
++	const omitted = pending.nodes.find((n) => n.id === "n2")!;
++	expect(Object.hasOwn(omitted, "route")).toBe(false);
++	expect(Object.hasOwn(omitted, "reasoning")).toBe(false);
++	expect(pending.nodes.find((n) => n.id === "v")?.executor).toBe("check");
++	expect(pending.nodes.find((n) => n.id === "ask")?.executor).toBe("orchestrator");
++	start(run, "n0", "sa-explicit", 1);
++	succeed(run, "n0", "done", 2);
++	expect(dagView(run).nodes.find((n) => n.id === "n0")).toMatchObject({ state: "succeeded", route: "provider/model", reasoning: "high" });
++	expect(plan.nodes[0]?.route).toBe("provider/model");
++});
+ 
+ const layoutOf = (view: DagView) => view.nodes.map((n) => ({ id: n.id, level: n.level, parents: n.parents }));
+ 
+--- preimage/test/tui-dag.test.ts
++++ current/test/tui-dag.test.ts
+@@ -3,9 +3,48 @@
+ import type { RunStatus } from "../src/core/dag.ts";
+ import type { NodeKind } from "../src/core/plan.ts";
+ import type { DagNodeState, DagNodeView, DagView, ResearchView, SubagentProgress } from "../src/core/ui-contract.ts";
+-import { type DagDisplayState, type DagLive, DagPane, dagBudget, dagLines, dagTitle, displayState, type FoldItem, foldRows, researchSummary } from "../src/tui/panes/dag.ts";
++import { type DagDisplayState, type DagLive, DagPane, dagBudget, dagLines, dagTitle, dagModelText, displayState, type FoldItem, foldRows, researchSummary } from "../src/tui/panes/dag.ts";
+ import type { AskView } from "../src/tui/state.ts";
+ import { bold, brailleSpinner, color, spacing, type Style } from "../src/tui/theme.ts";
++
++test("DAG model labels distinguish planned settings, unresolved inheritance and non-model executors", () => {
++	for (const state of ["pending", "running", "succeeded"] as const) {
++		const explicit = node({ id: "author", route: "provider/model", reasoning: "high", state });
++		expect(dagModelText(explicit)).toBe("model (plan): provider/model · reasoning (plan): high · actual execution: unknown");
++	}
++	expect(dagModelText(node({ id: "off", reasoning: "off" }))).toContain("reasoning (plan): off");
++	for (const route of [undefined, "inherit", ""] as const) {
++		const inherited = node({ id: "inherited", ...(route === undefined ? {} : { route }) });
++		expect(dagModelText(inherited)).toBe("model (plan): inherited (value unknown) · reasoning (plan): inherited (value unknown) · actual execution: unknown");
++	}
++	for (const executor of ["check", "orchestrator"] as const) {
++		const nonModel = node({ id: executor, executor, route: "ignored/model", reasoning: "max" });
++		expect(dagModelText(nonModel)).toBe(`model/reasoning: n/a (${executor}, no model child)`);
++	}
++	expect(dagModelText(node({ id: "ask", kind: "ask" }))).toContain("n/a (orchestrator");
++	expect(dagModelText(node({ id: "check", kind: "verify", handle: "check:suite" }))).toContain("n/a (check");
++});
++
++test("compact model settings survive long titles, render before dispatch and stay width-bounded and terminal-safe", () => {
++	const explicit = node({ id: "author", kind: "delegate", executor: "subagent", route: "provider/model", reasoning: "high", title: "a".repeat(200) });
++	const inherited = node({ id: "inherit", executor: "subagent" });
++	const fixture = view("running", [explicit, inherited]);
++	const wide = dagLines(fixture, 140, 3, live()).map(plain);
++	expect(wide[1]).toContain("plan model: provider/model · reasoning: high");
++	expect(wide[1]).toContain("pending");
++	expect(wide[2]).toContain("plan model: inherit/? · reasoning: inherit/?");
++	const hostile = node({ id: "unsafe", executor: "subagent", route: "provider/\x1b]2;title\x07\x1b[31m模".repeat(20) + "\n\x00\x08\u202e", reasoning: "off" });
++	const cleanText = dagModelText(hostile);
++	expect(cleanText).not.toMatch(/[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/);
++	for (let width = 4; width <= 180; width++) {
++		const lines = dagLines(view("running", [explicit, inherited, hostile]), width, 3, live());
++		expect(lines).toHaveLength(4);
++		for (const line of lines) {
++			expect(visibleWidth(line)).toBe(width);
++			expect(stripTerminalSequences(line)).not.toMatch(/[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/);
++		}
++	}
++});
+ 
+ const NOW = 1_700_000_000_000;
+ const research = (overrides: Partial<ResearchView> = {}): ResearchView => ({
+--- preimage/test/tui-dag-screen.test.ts
++++ current/test/tui-dag-screen.test.ts
+@@ -1,4 +1,7 @@
+ import { expect, test } from "bun:test";
++import { createRun } from "../src/core/dag.ts";
++import { dagView } from "../src/core/dag-view.ts";
++
+ import { stripTerminalSequences, visibleWidth } from "@earendil-works/pi-tui";
+ import { renderLayoutFrame } from "../node_modules/@earendil-works/pi-tui/dist/layout.js";
+ import { createHarness, MemoryTerminal } from "../script/bench/tui-render.ts";
+@@ -474,6 +477,65 @@
+ 	}
+ });
+ 
++test("projection reaches the pending compact pane and /dag model details without spawning a child", () => {
++	const { chat } = app();
++	try {
++		const run = createRun("projection-screen", { nodes: [
++			{ id: "author", kind: "delegate", route: "provider/model", reasoning: "high" },
++			{ id: "review", kind: "verify", covers: ["R"] },
++		], edges: [["author", "review"]], goal: { requirements: ["R"] } }, 0);
++		chat.chat.apply(snapshot(dagView(run)));
++		const rendered = frame(chat.screen, 140, 34).join("\n");
++		expect(rendered).toContain("plan model: provider/model · reasoning: high");
++		expect(rendered).toContain("ready");
++		chat.screen.prompt.onSubmit?.("/dag");
++		const picker = chat.screen.tui.modal?.component as Picker;
++		expect(picker.selected?.description).toContain("model (plan): provider/model · reasoning (plan): high");
++		picker.handleInput("\x04");
++		expect(chat.chat.data.blocks.at(-1)).toMatchObject({ kind: "notice", text: "node author\nmodel (plan): provider/model · reasoning (plan): high · actual execution: unknown" });
++	} finally {
++		chat.screen.tui.modal?.component.cancel();
++		chat.screen.stop();
++	}
++});
++
++test("/dag exposes full planned model and reasoning with Ctrl+D before a conversation exists and refreshes configuration", () => {
++	const { chat } = app();
++	try {
++		const configured = dag();
++		const route = "provider/" + "very-long-model-name-".repeat(12);
++		Object.assign(configured.nodes[0]!, { route, reasoning: "high", executor: "subagent", state: "pending" });
++		Object.assign(configured.nodes[2]!, { executor: "check", route: "not-used/model" });
++		chat.chat.apply({ type: "dag_status", dag: configured });
++		chat.screen.prompt.onSubmit?.("/dag");
++		let picker = chat.screen.tui.modal?.component as Picker;
++		expect(picker.selected?.description).toContain(route);
++		expect(picker.selected?.description).toContain("reasoning (plan): high");
++		expect(picker["options"][2]?.description).toContain("n/a (check, no model child)");
++		for (const width of [60, 80, 140]) {
++			const rows = picker.render(width);
++			for (const row of rows) expect(visibleWidth(row)).toBeLessThanOrEqual(width);
++		}
++		picker.handleInput("\x04");
++		expect(chat.screen.tui.modal).toBeUndefined();
++		expect(chat.screen.inTakeover).toBe(false);
++		expect(chat.chat.data.blocks.at(-1)).toMatchObject({ kind: "notice", text: `node survey\nmodel (plan): ${route} · reasoning (plan): high · actual execution: unknown` });
++		chat.screen.prompt.onSubmit?.("/dag");
++		picker = chat.screen.tui.modal?.component as Picker;
++		const next = structuredClone(configured);
++		Object.assign(next.nodes[0]!, { route: "new-provider/new-model\x1b]2;bad\x07\u202e", reasoning: "off" });
++		chat.chat.apply({ type: "dag_status", dag: next });
++		expect(picker.selected?.description).toContain("model (plan): new-provider/new-model");
++		expect(picker.selected?.description).toContain("reasoning (plan): off");
++		expect(picker.selected?.description).not.toMatch(/[\x00-\x1f\x7f-\x9f\u202a-\u202e]/);
++		picker.handleInput("\x04");
++		expect(chat.chat.data.blocks.at(-1)).toMatchObject({ kind: "notice", text: "node survey\nmodel (plan): new-provider/new-model · reasoning (plan): off · actual execution: unknown" });
++	} finally {
++		chat.screen.tui.modal?.component.cancel();
++		chat.screen.stop();
++	}
++});
++
+ test("/dag lists nodes by wave, follows live updates, opens a bound node's conversation and notices the rest", () => {
+ 	const { chat, terminal, opened } = app();
+ 	try {
+@@ -492,8 +554,8 @@
+ 			["Wave 2", "running · bot · Wire the bot"],
+ 			["Wave 3", "pending · check · Run the suite"],
+ 		]);
+-		expect(picker["options"][0]?.description).toBe("act · attempt 0/3 · found 3 modules");
+-		expect(picker["options"][2]?.description).toBe("verify · attempt 0/3 · <- bot running, survey done");
++		expect(picker["options"][0]?.description).toBe("act · model (plan): inherited (value unknown) · reasoning (plan): inherited (value unknown) · actual execution: unknown · attempt 0/3 · found 3 modules");
++		expect(picker["options"][2]?.description).toBe("verify · model (plan): inherited (value unknown) · reasoning (plan): inherited (value unknown) · actual execution: unknown · attempt 0/3 · <- bot running, survey done");
+ 		const rendered = picker.render(80).map(plain).join("\n");
+ 		expect(rendered).toContain("Wave 1");
+ 		expect(rendered).toContain("Wave 3");

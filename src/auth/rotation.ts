@@ -1,8 +1,9 @@
 import type { AssistantMessage, AssistantMessageEvent } from "@earendil-works/pi-ai";
 import type { MutableModels, Provider } from "@earendil-works/pi-ai/models";
 import { AssistantMessageEventStream } from "@earendil-works/pi-ai/utils/event-stream";
-import { accountLabel, classifyAccountFailure, type PoolAccount } from "./pool.ts";
+import { accountLabel, classifyAccountFailure, hasUncertainExecution, type PoolAccount } from "./pool.ts";
 import type { AccountStore } from "./store.ts";
+import { isSweQuotaDenial } from "./swe-quota-fallback.ts";
 
 /**
  * Carries the API key pi-ai resolved for one attempt from the provider call back to the rotation loop, so a failure
@@ -17,6 +18,11 @@ type WithServed = { [SERVED]?: ServedHolder; apiKey?: string };
 const MAX_ATTEMPTS = 8;
 
 export type RotationLog = (message: string) => void;
+
+export type RotationOptions = {
+	/** Global composition: forbid uncertain replay on every provider, and exit definite SWE quota to Sol. */
+	readonly stopOnSweQuota?: boolean;
+};
 
 /** The provider recording the API key of each request into the attempt's holder; behaviour is otherwise unchanged. */
 export function recordServedAccount<P extends Provider>(provider: P): P {
@@ -63,7 +69,7 @@ function setupError(model: { api: string; provider: string; id: string }, error:
  * default backoff) and stays out of selection meanwhile. Requests with an explicit `apiKey`, single-account
  * providers, aborted requests and failures after output started pass through unchanged.
  */
-export function withAccountRotation(models: MutableModels, store: AccountStore, log: RotationLog = (message) => console.error(message)): MutableModels {
+export function withAccountRotation(models: MutableModels, store: AccountStore, log: RotationLog = (message) => console.error(message), policy: RotationOptions = {}): MutableModels {
 	for (const kind of ["stream", "streamSimple"] as const) {
 		const original = models[kind].bind(models) as (model: never, context: never, options?: WithServed & { signal?: AbortSignal }) => AssistantMessageEventStream;
 		const rotating = (model: { api: string; provider: string; id: string }, context: unknown, options?: WithServed & { signal?: AbortSignal }) => {
@@ -96,7 +102,12 @@ export function withAccountRotation(models: MutableModels, store: AccountStore, 
 						return;
 					}
 					const classified = failure.stopReason === "error" && !options?.signal?.aborted ? classifyAccountFailure(failure.errorMessage) : undefined;
-					if (classified && selected && attempt < MAX_ATTEMPTS) {
+					// The global composition protects BOTH origin and fallback before inner pool mutation.
+					// Historical quota text cannot make an uncertain Sol attempt safe to replay.
+					const stopOnSweFailure = policy.stopOnSweQuota && (hasUncertainExecution(failure.errorMessage)
+						|| (model.provider === "devin" && !committed && failure.stopReason === "error"
+							&& !options?.signal?.aborted && isSweQuotaDenial(failure.errorMessage)));
+					if (!stopOnSweFailure && classified && selected && attempt < MAX_ATTEMPTS) {
 						const outcome = await store.markFailed(model.provider, classified, {
 							...(holder.apiKey !== undefined ? { apiKey: holder.apiKey } : {}),
 							accountId: selected.id,

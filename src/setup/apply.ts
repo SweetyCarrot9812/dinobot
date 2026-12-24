@@ -1,5 +1,7 @@
+import { normalize } from "node:path";
 import type { ManifestApplyRequest } from "../commands/types.ts";
 import type { DaemonInfo, ShutdownResult } from "../core/daemon-info.ts";
+import { DAEMON_LOCKED_EXIT_CODE } from "../core/daemon-lock.ts";
 import { ManifestConflictError, type ManifestSnapshot, sha256Hex } from "./manifest-file.ts";
 
 /**
@@ -13,9 +15,11 @@ import { ManifestConflictError, type ManifestSnapshot, sha256Hex } from "./manif
  *       is owned by a TUI and is idle; C never moves `bot.dataDir` or `api.port`.
  *   I3  every exit leaves M equal to what the running daemon booted from, or reports the exact exception:
  *       applied (M=C, daemon on C), rolled_back (M=B, daemon on B), stuck (M=B, D still stopping, nothing spawned),
- *       failed (M=B, no daemon running), saved_external (M=C, an external owner must restart its service).
+ *       failed (normally M=B; candidateRetained explicitly reports M=C after uncertain lock contention),
+ *       saved_external (M=C, an external owner must restart its service).
  *   I4  a journal `<manifest>.setup-journal.json` exists exactly while M may disagree with the running daemon; a TUI that
- *       finds one at start reconciles it before connecting ({@link recoverInterruptedApply}).
+ *       finds one at start reconciles it before connecting ({@link recoverInterruptedApply}). Contended journals never
+ *       restore B automatically while the competing daemon's identity remains unconfirmed.
  */
 export type ApplyOutcome =
 	| { readonly status: "applied" }
@@ -29,9 +33,9 @@ export type ApplyOutcome =
 	| { readonly status: "busy"; readonly threads: readonly string[] }
 	| { readonly status: "stuck"; readonly pid: number }
 	| { readonly status: "rolled_back"; readonly reason: string; readonly log: string }
-	| { readonly status: "failed"; readonly reason: string; readonly log: string };
+	| { readonly status: "failed"; readonly reason: string; readonly log: string; readonly candidateRetained?: true };
 
-export type ApplyJournal = { readonly baseSha256: string; readonly candidateSha256: string; readonly pid: number; readonly startedAt: string };
+export type ApplyJournal = { readonly baseSha256: string; readonly candidateSha256: string; readonly pid: number; readonly startedAt: string; readonly contended?: true };
 
 export type Validation = { readonly ok: true } | { readonly ok: false; readonly problems: readonly string[] };
 
@@ -47,7 +51,7 @@ export type ApplyPorts = {
 	info(): Promise<DaemonInfo | undefined>;
 	shutdown(pid: number): Promise<ShutdownResult>;
 	alive(pid: number): boolean;
-	spawn(manifestPath: string): Promise<{ readonly pid: number; exited(): boolean }>;
+	spawn(manifestPath: string): Promise<{ readonly pid: number; exited(): boolean; exitCode?(): number | null }>;
 	kill(pid: number, signal: "SIGTERM" | "SIGKILL"): void;
 	logTail(): Promise<string>;
 	journal: {
@@ -102,7 +106,8 @@ export async function applyManifestChange(request: ManifestApplyRequest, ports: 
 	if (info.busy.length > 0) return { status: "busy", threads: info.busy };
 
 	const pid = info.pid;
-	await ports.journal.write(path, { baseSha256: base.sha256, candidateSha256, pid, startedAt: new Date(ports.now()).toISOString() });
+	const journal: ApplyJournal = { baseSha256: base.sha256, candidateSha256, pid, startedAt: new Date(ports.now()).toISOString() };
+	await ports.journal.write(path, journal);
 	try {
 		await ports.replace(path, request.candidate, base.sha256, true);
 	} catch (error) {
@@ -131,12 +136,18 @@ export async function applyManifestChange(request: ManifestApplyRequest, ports: 
 		return { status: "stuck", pid };
 	}
 
+	// Persist the safe recovery mode BEFORE spawning: a crash after losing the lock must not restore B over a winner.
+	await ports.journal.write(path, { ...journal, contended: true });
 	const started = await startDaemon(ports, path, candidateSha256, limits);
 	if (started.ok) {
 		await ports.journal.clear(path);
 		return { status: "applied" };
 	}
 	const log = await ports.logTail().catch(() => "");
+	if (started.contended) {
+		// A competing process may already be booting C. Never restore B or spawn a rollback over it.
+		return { status: "failed", reason: started.reason, log, candidateRetained: true };
+	}
 	if (started.child !== undefined && !(await stopProcess(ports, started.child, limits))) {
 		await restore();
 		await ports.journal.clear(path);
@@ -161,14 +172,15 @@ export async function applyManifestChange(request: ManifestApplyRequest, ports: 
  * from the candidate the apply finished; otherwise the base is restored on disk from `.bak` (when the file still holds the
  * candidate) so the next daemon boots from what was running before.
  */
-export async function recoverInterruptedApply(manifestPath: string, ports: Pick<ApplyPorts, "read" | "replace" | "info" | "journal">): Promise<"none" | "completed" | "recovered"> {
+export async function recoverInterruptedApply(manifestPath: string, ports: Pick<ApplyPorts, "read" | "replace" | "info" | "journal" | "realpath">): Promise<"none" | "completed" | "recovered"> {
 	const journal = await ports.journal.read(manifestPath);
 	if (journal === undefined) return "none";
 	const info = await ports.info().catch(() => undefined);
-	if (info !== undefined && info.manifestSha256 === journal.candidateSha256) {
+	if (info !== undefined && info.manifestSha256 === journal.candidateSha256 && await sameManifest(manifestPath, info.manifestPath, ports.realpath)) {
 		await ports.journal.clear(manifestPath);
 		return "completed";
 	}
+	if (journal.contended) throw new Error(`Setup is unconfirmed: another daemon may be starting. The new settings and recovery journal were kept at ${manifestPath}; wait for that daemon and reopen dinobot. If it stays unavailable, inspect the daemon log and recover settings manually after confirming no daemon uses this data directory. No rollback or replacement was started.`);
 	const current = await ports.read(manifestPath).catch(() => undefined);
 	if (current?.sha256 === journal.candidateSha256) {
 		const backup = await ports.read(backupPath(manifestPath));
@@ -222,7 +234,14 @@ async function stopProcess(ports: ApplyPorts, pid: number, limits: ApplyLimits):
 
 type Started =
 	| { readonly ok: true }
-	| { readonly ok: false; readonly reason: string; readonly child?: number; readonly foreign?: boolean };
+	| { readonly ok: false; readonly reason: string; readonly child?: number; readonly foreign?: boolean; readonly contended?: boolean };
+
+async function sameManifest(expected: string, actual: string, realpath: ApplyPorts["realpath"]): Promise<boolean> {
+	try {
+		const [a, b] = await Promise.all([realpath(expected), realpath(actual)]);
+		return process.platform === "win32" ? normalize(a).toLowerCase() === normalize(b).toLowerCase() : a === b;
+	} catch { return false; }
+}
 
 /**
  * Spawns a daemon and waits until one answers with its identity. Ours booted from `sha256`: success. Another process
@@ -230,22 +249,32 @@ type Started =
  * too. Anything else is a failure carrying the child's pid when it may still be alive.
  */
 async function startDaemon(ports: ApplyPorts, path: string, sha256: string, limits: ApplyLimits): Promise<Started> {
-	let child: { readonly pid: number; exited(): boolean };
+	let child: { readonly pid: number; exited(): boolean; exitCode?(): number | null };
 	try {
 		child = await ports.spawn(path);
 	} catch (error) {
 		return { ok: false, reason: `could not start dinobot: ${error instanceof Error ? error.message : String(error)}` };
 	}
 	const deadline = ports.now() + limits.startMs;
+	let contended = false;
 	while (ports.now() < deadline) {
+		if (child.exited() && !contended) {
+			// Native clients use this child's exit status, never a shared log's ordering.
+			contended = child.exitCode?.() === DAEMON_LOCKED_EXIT_CODE;
+			if (!child.exitCode) {
+				// Legacy embedders without exit metadata can only conservatively hold on a bounded log refusal.
+				const tail = await ports.logTail().catch(() => "");
+				contended = /another dinobot daemon is already running/i.test(tail);
+			}
+		}
 		const info = await ports.info().catch(() => undefined);
 		if (info !== undefined) {
-			if (info.manifestSha256 === sha256 && (info.pid === child.pid || !ports.alive(child.pid))) return { ok: true };
+			if (info.manifestSha256 === sha256 && await sameManifest(path, info.manifestPath, ports.realpath) && (info.pid === child.pid || !ports.alive(child.pid))) return { ok: true };
 			if (info.pid === child.pid) return { ok: false, reason: "the new daemon booted from different settings", child: child.pid };
-			if (!ports.alive(child.pid)) return { ok: false, reason: `another process (pid ${info.pid}) answers on the API port`, foreign: true };
+			if (!ports.alive(child.pid)) return { ok: false, reason: `another process (pid ${info.pid}) answers on the API port`, foreign: true, contended };
 		}
-		if (child.exited()) return { ok: false, reason: "the daemon exited during startup" };
+		if (child.exited() && !contended) return { ok: false, reason: "the daemon exited during startup" };
 		await ports.sleep(limits.pollMs);
 	}
-	return { ok: false, reason: `the daemon did not answer within ${Math.round(limits.startMs / 1000)}s`, child: child.pid };
+	return { ok: false, reason: `the daemon did not answer within ${Math.round(limits.startMs / 1000)}s`, ...(contended ? { contended: true } : { child: child.pid }) };
 }

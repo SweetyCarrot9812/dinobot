@@ -7,7 +7,7 @@ import { createModels } from "@earendil-works/pi-ai/models";
 import { fauxProvider, fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { NodeExecutionEnv, isNativeProcessEvent } from "@earendil-works/pi-durable/env/node";
-import { NativeProvenanceDoc } from "../src/core/claim-cleanup.ts";
+import { nativeAcquiredTokens, NativeProvenanceDoc } from "../src/core/claim-cleanup.ts";
 import { ClaimsDoc, acquire, release, type Claim } from "../src/core/claims.ts";
 import { openBot } from "../src/core/bot.ts";
 
@@ -28,7 +28,7 @@ for (const mode of ["direct", "codemode-only"] as const) test("canonical native 
   let journal;for(let i=0;i<800;i++){journal=await bot.harness.snapshot(NativeProvenanceDoc,root.id,context);const e=journal?.calls.find(c=>c.kind==="process")?.processes?.find(e=>e.phase==="started");if(e){pid=e.pid!;break;}await Bun.sleep(10);}
   if(!pid) console.log("NO IDENTITY",JSON.stringify(journal),JSON.stringify(await root.entries({},100,undefined,context)));
   expect(pid).toBeGreaterThan(0);expect(()=>process.kill(pid,0)).not.toThrow();
-  const running=journal!.calls.find(c=>c.kind==="process")!;expect(running.phase).toBe("unknown");expect(running.processes!.find(e=>e.phase==="started")!.startTime).toBeTruthy();expect(running.acquiredTokens!.map(c=>c.token)).toEqual([original!.token,oldReplacement!.token]);
+  const running=journal!.calls.find(c=>c.kind==="process")!;expect(running.phase).toBe("unknown");expect(running.processes!.find(e=>e.phase==="started")!.startTime).toBeTruthy();expect(nativeAcquiredTokens(running).map(c=>c.token)).toEqual([original!.token,oldReplacement!.token]);
   expect(isNativeProcessEvent({...running.processes![0],phase:"settled",canonical:true})).toBe(false);
   await bot.harness.commit(async tx=>{const state=await tx.doc(ClaimsDoc);expect(release(state,original!.holder,original!.key,Date.now()+10000000).some(c=>c.token===original!.token)).toBe(false);expect(acquire(state,{key:original!.key,holder:"fixture:overlap",intent:"blocked",ttlMs:60000},Date.now()+10000000).status).toBe("conflict");},context);
   expect((await submission.wait(context)).status).toBe("done");

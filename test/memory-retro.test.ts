@@ -8,7 +8,7 @@ import { type FauxResponseFactory, fauxAssistantMessage, fauxProvider, fauxToolC
 import { type Conversation, type EntryRecord, type JsonObject, MemoryStorage, type Storage } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { openBot, type Bot } from "../src/core/bot.ts";
-import { AgreementsDoc, addAgreement } from "../src/core/memory/agreements.ts";
+import { AgreementsDoc, addAgreement, agreementId, violateAgreement } from "../src/core/memory/agreements.ts";
 import { DISABLED_MEMORY, type MemoryConfig } from "../src/core/memory/config.ts";
 import { RETRO_MARKER, RetroDoc } from "../src/core/memory/retro.ts";
 import { createChatData, ingestEntry } from "../src/tui/state.ts";
@@ -211,6 +211,116 @@ test("full scope: the retrospective merges overlapping retro items first, then t
 		["Run bun run typecheck and bun test before pushing.", "retro"],
 		["Read the ADR before changing memory code.", "retro"],
 	]);
+});
+
+test("a blocked project addition gets one repair after an invalid first merge, preserving independent additions", async () => {
+	const workspace = await directory();
+	const memory: MemoryConfig = { ...RETRO, retro: { ...RETRO.retro, maxActivePerProject: 3 } };
+	const [a, b] = ["Run tests before pushing.", "Run typecheck before pushing."].map((text) => agreementId("project", workspace, text));
+	const teamAddition = "Use plain English in status updates.";
+	const team = agreementId("team", undefined, teamAddition);
+	const newLesson = "Read the design notes before changing memory.";
+	const merged = "Run tests and typecheck before pushing.";
+	const human = "Do not change public commands.";
+	let calls = 0;
+	const { bot, retroPrompts, say } = await start({
+		workspace, memory,
+		retro: () => JSON.stringify({ agreements: ++calls === 1 ? [
+			{ op: "add", kind: "lesson", scope: "project", text: newLesson },
+			{ op: "merge", ids: [a, b], text: "가".repeat(301) },
+			{ op: "add", kind: "preference", scope: "team", text: teamAddition },
+		] : [
+			{ op: "merge", ids: [a, team], text: "This cross-scope merge must be ignored." },
+			{ op: "merge", ids: [a, b], text: human },
+			{ op: "merge", ids: [a, b], text: newLesson },
+			{ op: "merge", ids: [a, b], text: merged },
+			{ op: "retire", id: team },
+			{ op: "add", kind: "lesson", text: "An unsolicited replacement operation." },
+		] }),
+	});
+	await bot.harness.commit(async (tx) => {
+		const draft = await tx.doc(AgreementsDoc);
+		const base = { kind: "lesson" as const, scope: "project" as const, project: workspace, now: 1 };
+		addAgreement(draft, { ...base, text: "Run tests before pushing.", origin: "retro" }, memory.retro);
+		addAgreement(draft, { ...base, text: "Run typecheck before pushing.", origin: "retro" }, memory.retro);
+		addAgreement(draft, { ...base, text: human, origin: "human" }, memory.retro);
+	}, context);
+	await say("I changed memory without reading the design notes.");
+	await say("Read the notes before changing memory next time.");
+	const conversation = await bot.conversation("test", "T1", context);
+	const state = await until(() => bot.harness.snapshot(RetroDoc, conversation.id, context), (value) => value?.window.state === "committed", "capacity repair settled");
+	expect(retroPrompts).toHaveLength(2);
+	expect(retroPrompts[1]).toContain(newLesson);
+	expect(retroPrompts[1]).not.toContain(teamAddition);
+	expect(state?.receipts).toHaveLength(1);
+	expect(state?.receipts[0]?.keys).toContain(agreementId("project", workspace, newLesson));
+	expect((await ledger(bot))?.items.map(({ text, origin }) => [text, origin])).toEqual([
+		[human, "human"],
+		[teamAddition, "retro"],
+		[merged, "retro"],
+		[newLesson, "retro"],
+	]);
+});
+
+test("a full project with fewer than two eligible retro agreements does not request a capacity repair", async () => {
+	const workspace = await directory();
+	const memory: MemoryConfig = { ...RETRO, retro: { ...RETRO.retro, maxActivePerProject: 2 } };
+	const { bot, retroPrompts, say } = await start({ workspace, memory, retro: () => add("Read the design notes.") });
+	await bot.harness.commit(async (tx) => {
+		const draft = await tx.doc(AgreementsDoc);
+		const base = { kind: "lesson" as const, scope: "project" as const, project: workspace, now: 1 };
+		addAgreement(draft, { ...base, text: "Run tests before pushing.", origin: "retro" }, memory.retro);
+		addAgreement(draft, { ...base, text: "Do not change public commands.", origin: "human" }, memory.retro);
+	}, context);
+	const before = await ledger(bot);
+	await say("I changed memory without reading the design notes.");
+	await say("Read the notes before changing memory next time.");
+	const conversation = await bot.conversation("test", "T1", context);
+	await until(() => bot.harness.snapshot(RetroDoc, conversation.id, context), (value) => value?.window.state === "committed", "full scope settled");
+	expect(retroPrompts).toHaveLength(1);
+	expect(await ledger(bot)).toEqual(before);
+});
+
+test("a capacity repair cannot merge over an agreement updated after the repair prompt", async () => {
+	const workspace = await directory();
+	const memory: MemoryConfig = { ...RETRO, retro: { ...RETRO.retro, maxActivePerProject: 2 } };
+	const [a, b] = ["Run tests before pushing.", "Run typecheck before pushing."].map((text) => agreementId("project", workspace, text));
+	const teamAddition = "Use plain English in status updates.";
+	const started = Promise.withResolvers<void>();
+	const reply = Promise.withResolvers<string>();
+	const { bot, retroPrompts, say } = await start({
+		workspace, memory,
+		retro: (prompt) => {
+			if (prompt.startsWith("Capacity repair.")) {
+				started.resolve();
+				return reply.promise;
+			}
+			return JSON.stringify({ agreements: [
+				{ op: "add", kind: "lesson", text: "Read the design notes." },
+				{ op: "add", kind: "preference", scope: "team", text: teamAddition },
+			] });
+		},
+	});
+	await bot.harness.commit(async (tx) => {
+		const draft = await tx.doc(AgreementsDoc);
+		const base = { kind: "lesson" as const, scope: "project" as const, project: workspace, origin: "retro" as const, now: 1 };
+		addAgreement(draft, { ...base, text: "Run tests before pushing." }, memory.retro);
+		addAgreement(draft, { ...base, text: "Run typecheck before pushing." }, memory.retro);
+	}, context);
+	await say("I changed memory without reading the design notes.");
+	await say("Read the notes before changing memory next time.");
+	await until(() => retroPrompts.length, (count) => count === 2, "capacity repair request");
+	await started.promise;
+	const updated = "Run tests before pushing and include the results.";
+	await bot.harness.commit(async (tx) => {
+		const draft = await tx.doc(AgreementsDoc);
+		violateAgreement(draft, a!, workspace, updated, 2, memory.retro);
+	}, context);
+	reply.resolve(JSON.stringify({ agreements: [{ op: "merge", ids: [a, b], text: "Run tests and typecheck before pushing." }] }));
+	const conversation = await bot.conversation("test", "T1", context);
+	await until(() => bot.harness.snapshot(RetroDoc, conversation.id, context), (value) => value?.window.state === "committed", "stale capacity repair settled");
+	expect(retroPrompts).toHaveLength(2);
+	expect((await ledger(bot))?.items.map(({ text }) => text)).toEqual([updated, "Run typecheck before pushing.", teamAddition]);
 });
 
 test("tools: a person's agreement applies without retrospectives and stays owned by a person", async () => {

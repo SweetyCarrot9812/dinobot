@@ -1,0 +1,55 @@
+ M src/api/server.ts
+ M src/auth/index.ts
+ M src/core/claim-cleanup.ts
+ M src/core/claim-reconcile.ts
+ M src/core/claims.ts
+ M src/core/daemon-lock.ts
+ M src/core/dag-view.ts
+ M src/core/dag.ts
+ M src/core/fast.ts
+ M src/core/plan.ts
+ M src/core/reasoning.ts
+ M src/core/sessions.ts
+ M src/core/ui-contract.ts
+ M src/extensions/dag.ts
+ M src/extensions/goal.ts
+ M src/extensions/liveness.ts
+ M src/extensions/sessions.ts
+ M src/extensions/subagents.ts
+ M src/main.ts
+ M src/setup/apply.ts
+ M src/setup/locale.ts
+ M src/tui/app.ts
+ M src/tui/client.ts
+ M src/tui/daemon.ts
+ M src/tui/panes/dag.ts
+ M src/tui/setup-apply.ts
+ M test/api.test.ts
+ M test/claim-auto-reconcile.test.ts
+ M test/claim-reconcile.test.ts
+ M test/claims-subagent.test.ts
+ M test/claims-wait.test.ts
+ M test/daemon-info.test.ts
+ M test/daemon-lock-process.test.ts
+ M test/dag-route-validation.test.ts
+ M test/dag-view.test.ts
+ M test/goal.test.ts
+ M test/liveness.test.ts
+ M test/setup-apply.test.ts
+ M test/tui-dag-screen.test.ts
+ M test/tui-dag.test.ts
+?? .omo/
+?? src/auth/devin.ts
+?? src/auth/openai-terra.ts
+?? src/core/claim-activity.ts
+?? src/core/delegation-policy.ts
+?? test/claim-active-only.test.ts
+?? test/devin.test.ts
+?? test/openai-delegation.test.ts
+?? test/openai-terra.test.ts
+?? test/subagent-reasoning.test.ts
+?? test/tui-daemon-start.test.ts
+
+STDERR
+
+EXIT 0

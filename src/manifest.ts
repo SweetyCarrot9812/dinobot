@@ -11,7 +11,7 @@ import { SkillEvolutionShape, skillEvolutionConfig, type SkillEvolutionConfig } 
 import { skillCurationConfig, type SkillCurationOptions } from "./core/skills/curation.ts";
 import { type MemoryConfig, memoryConfig, MemoryShape } from "./core/memory/config.ts";
 import { type AgentDefinition, loadAgents } from "./extensions/subagents.ts";
-import { type LoadedPlugin, loadPlugin, type Plugin, type PluginHost } from "./plugins/types.ts";
+import { type LoadedPlugin, loadPlugin, type Plugin, pluginConfigProblems, type PluginHost } from "./plugins/types.ts";
 import { dependencyHost } from "./deps/index.ts";
 import { resolve } from "node:path";
 import { withDefaultSkills } from "./plugins/skills/index.ts";
@@ -126,8 +126,27 @@ export async function loadManifest(path: string, catalogs: Catalogs): Promise<Ma
 	return parseManifest(Bun.YAML.parse(await Bun.file(path).text()), catalogs);
 }
 
-/** Validate everything up front and report every problem at once, so a bad customer config fails at boot. */
+export type ManifestConfig = Omit<Manifest, "plugins">;
+
+export type PreparedManifest = {
+	readonly config: ManifestConfig;
+	load(): Promise<Manifest>;
+};
+
+/** Read client and daemon bootstrap settings without opening plugin resources. */
+export async function prepareManifest(raw: unknown, catalogs: Catalogs): Promise<PreparedManifest> {
+	const plan = await manifestPlan(raw, catalogs);
+	const problems = plan.validate();
+	if (problems.length > 0) throw new ManifestError(problems);
+	return { config: plan.config, load: plan.load };
+}
+
+/** Validate and load all plugins, reporting manifest and runtime plugin problems together. */
 export async function parseManifest(raw: unknown, catalogs: Catalogs): Promise<Manifest> {
+	return (await manifestPlan(raw, catalogs)).load();
+}
+
+async function manifestPlan(raw: unknown, catalogs: Catalogs): Promise<PreparedManifest & { validate(): string[] }> {
 	if (!Value.Check(ManifestShape, raw)) {
 		throw new ManifestError([...Value.Errors(ManifestShape, raw)].map((error) => `${error.instancePath || "/"}: ${error.message}`));
 	}
@@ -189,24 +208,18 @@ export async function parseManifest(raw: unknown, catalogs: Catalogs): Promise<M
 
 	// Manifest entries in order (problems too), then the catalog's default plugins the manifest does not
 	// mention (ADR 0058). `false` turns a default plugin off; for any other plugin it stays a config error.
-	const plugins: LoadedPlugin[] = [];
-	const host = { ...(catalogs.host ?? dependencyHost(catalogs.plugins)), dataDir: resolve(raw.bot.dataDir) };
-	const load = async (plugin: Plugin, config: unknown) => {
-		const loaded = await loadPlugin(plugin, config, host);
-		if (Array.isArray(loaded)) problems.push(...loaded);
-		else plugins.push(loaded);
-	};
+	type PluginEntry = { plugin: Plugin; config: unknown } | { problem: string };
+	const entries: PluginEntry[] = [];
 	for (const [id, config] of Object.entries(raw.plugins)) {
 		const plugin = Object.hasOwn(catalogs.plugins, id) ? catalogs.plugins[id] : undefined; // own keys only, not `toString`
-		if (plugin === undefined) problems.push(`plugins.${id}: unknown plugin (available: ${Object.keys(catalogs.plugins).join(", ")})`);
-		else if (!(config === false && plugin.enabledByDefault)) await load(plugin, config);
+		if (plugin === undefined) entries.push({ problem: `plugins.${id}: unknown plugin (available: ${Object.keys(catalogs.plugins).join(", ")})` });
+		else if (!(config === false && plugin.enabledByDefault)) entries.push({ plugin, config });
 	}
 	for (const [id, plugin] of Object.entries(catalogs.plugins)) {
-		if (plugin.enabledByDefault && !Object.hasOwn(raw.plugins, id)) await load(plugin, {});
+		if (plugin.enabledByDefault && !Object.hasOwn(raw.plugins, id)) entries.push({ plugin, config: {} });
 	}
 
-	if (problems.length > 0) throw new ManifestError(problems);
-	return {
+	const config: ManifestConfig = {
 		enabled: raw.bot.enabled,
 		dataDir: raw.bot.dataDir,
 		...(raw.bot.workspaceRoot ? { workspaceRoot: raw.bot.workspaceRoot } : {}),
@@ -221,8 +234,43 @@ export async function parseManifest(raw: unknown, catalogs: Catalogs): Promise<M
 		promptProfile: (raw.bot.promptProfile ?? "full") as PromptProfile,
 		...(raw.api ? { api: raw.api } : {}),
 		channels,
-		plugins: await withDefaultSkills(plugins),
 		agents,
 		commands: { disabled },
+	};
+	return {
+		config,
+		validate() {
+			return [...problems, ...entries.flatMap((entry) =>
+				"problem" in entry ? [entry.problem] : pluginConfigProblems(entry.plugin, entry.config),
+			)];
+		},
+		async load() {
+			const errors = [...problems];
+			const plugins: LoadedPlugin[] = [];
+			const host = { ...(catalogs.host ?? dependencyHost(catalogs.plugins)), dataDir: resolve(config.dataDir) };
+			try {
+				const settled = await Promise.allSettled(entries.map(async (entry) =>
+					"problem" in entry ? { problem: entry.problem } : await loadPlugin(entry.plugin, entry.config, host),
+				));
+				for (const result of settled) {
+					if (result.status === "rejected") continue;
+					const loaded = result.value;
+					if ("problem" in loaded) {
+						errors.push(loaded.problem);
+					} else if (Array.isArray(loaded)) {
+						errors.push(...loaded);
+					} else {
+						plugins.push(loaded);
+					}
+				}
+				const failure = settled.find((result) => result.status === "rejected");
+				if (failure) throw failure.reason;
+				if (errors.length > 0) throw new ManifestError(errors);
+				return { ...config, plugins: await withDefaultSkills(plugins) };
+			} catch (error) {
+				await Promise.allSettled(plugins.reverse().map(async (plugin) => plugin.close?.()));
+				throw error;
+			}
+		},
 	};
 }

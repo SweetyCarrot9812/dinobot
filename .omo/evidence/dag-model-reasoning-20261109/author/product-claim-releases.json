@@ -1,0 +1,191 @@
+[
+  {
+    "path": "src/core/ui-contract.ts",
+    "receipt": {
+      "content": [
+        {
+          "type": "text",
+          "text": "Released c:/users/tkand/appdata/local/packages/openai.codex_2p2nqsd0c76g0/localcache/local/dinobot/source/src/core/ui-contract.ts."
+        }
+      ],
+      "details": {
+        "claims": [
+          {
+            "key": "c:/users/tkand/appdata/local/packages/openai.codex_2p2nqsd0c76g0/localcache/local/dinobot/source/src/core/ui-contract.ts",
+            "holder": "conversation:296641",
+            "intent": "dag-display-author: scoped UI model/reasoning implementation and evidence",
+            "token": 1482,
+            "acquiredAt": 1794198857611,
+            "expiresAt": 1794201257611,
+            "executionObservedAt": 1794199169241
+          }
+        ],
+        "fenced": [],
+        "unfenced": []
+      },
+      "diagnostics": []
+    }
+  },
+  {
+    "path": "src/core/dag-view.ts",
+    "receipt": {
+      "content": [
+        {
+          "type": "text",
+          "text": "Released c:/users/tkand/appdata/local/packages/openai.codex_2p2nqsd0c76g0/localcache/local/dinobot/source/src/core/dag-view.ts."
+        }
+      ],
+      "details": {
+        "claims": [
+          {
+            "key": "c:/users/tkand/appdata/local/packages/openai.codex_2p2nqsd0c76g0/localcache/local/dinobot/source/src/core/dag-view.ts",
+            "holder": "conversation:296641",
+            "intent": "dag-display-author: scoped UI model/reasoning implementation and evidence",
+            "token": 1483,
+            "acquiredAt": 1794198857616,
+            "expiresAt": 1794201257616,
+            "executionObservedAt": 1794199169241
+          }
+        ],
+        "fenced": [],
+        "unfenced": []
+      },
+      "diagnostics": []
+    }
+  },
+  {
+    "path": "src/tui/panes/dag.ts",
+    "receipt": {
+      "content": [
+        {
+          "type": "text",
+          "text": "Released c:/users/tkand/appdata/local/packages/openai.codex_2p2nqsd0c76g0/localcache/local/dinobot/source/src/tui/panes/dag.ts."
+        }
+      ],
+      "details": {
+        "claims": [
+          {
+            "key": "c:/users/tkand/appdata/local/packages/openai.codex_2p2nqsd0c76g0/localcache/local/dinobot/source/src/tui/panes/dag.ts",
+            "holder": "conversation:296641",
+            "intent": "dag-display-author: scoped UI model/reasoning implementation and evidence",
+            "token": 1484,
+            "acquiredAt": 1794198857621,
+            "expiresAt": 1794201257621,
+            "executionObservedAt": 1794199169241
+          }
+        ],
+        "fenced": [],
+        "unfenced": []
+      },
+      "diagnostics": []
+    }
+  },
+  {
+    "path": "src/tui/app.ts",
+    "receipt": {
+      "content": [
+        {
+          "type": "text",
+          "text": "Released c:/users/tkand/appdata/local/packages/openai.codex_2p2nqsd0c76g0/localcache/local/dinobot/source/src/tui/app.ts."
+        }
+      ],
+      "details": {
+        "claims": [
+          {
+            "key": "c:/users/tkand/appdata/local/packages/openai.codex_2p2nqsd0c76g0/localcache/local/dinobot/source/src/tui/app.ts",
+            "holder": "conversation:296641",
+            "intent": "dag-display-author: scoped UI model/reasoning implementation and evidence",
+            "token": 1485,
+            "acquiredAt": 1794198857631,
+            "expiresAt": 1794201257631,
+            "executionObservedAt": 1794199169241
+          }
+        ],
+        "fenced": [],
+        "unfenced": []
+      },
+      "diagnostics": []
+    }
+  },
+  {
+    "path": "test/dag-view.test.ts",
+    "receipt": {
+      "content": [
+        {
+          "type": "text",
+          "text": "Released c:/users/tkand/appdata/local/packages/openai.codex_2p2nqsd0c76g0/localcache/local/dinobot/source/test/dag-view.test.ts."
+        }
+      ],
+      "details": {
+        "claims": [
+          {
+            "key": "c:/users/tkand/appdata/local/packages/openai.codex_2p2nqsd0c76g0/localcache/local/dinobot/source/test/dag-view.test.ts",
+            "holder": "conversation:296641",
+            "intent": "dag-display-author: scoped UI model/reasoning implementation and evidence",
+            "token": 1486,
+            "acquiredAt": 1794198857637,
+            "expiresAt": 1794201257637,
+            "executionObservedAt": 1794199169241
+          }
+        ],
+        "fenced": [],
+        "unfenced": []
+      },
+      "diagnostics": []
+    }
+  },
+  {
+    "path": "test/tui-dag.test.ts",
+    "receipt": {
+      "content": [
+        {
+          "type": "text",
+          "text": "Released c:/users/tkand/appdata/local/packages/openai.codex_2p2nqsd0c76g0/localcache/local/dinobot/source/test/tui-dag.test.ts."
+        }
+      ],
+      "details": {
+        "claims": [
+          {
+            "key": "c:/users/tkand/appdata/local/packages/openai.codex_2p2nqsd0c76g0/localcache/local/dinobot/source/test/tui-dag.test.ts",
+            "holder": "conversation:296641",
+            "intent": "dag-display-author: scoped UI model/reasoning implementation and evidence",
+            "token": 1487,
+            "acquiredAt": 1794198857642,
+            "expiresAt": 1794201257642,
+            "executionObservedAt": 1794199169241
+          }
+        ],
+        "fenced": [],
+        "unfenced": []
+      },
+      "diagnostics": []
+    }
+  },
+  {
+    "path": "test/tui-dag-screen.test.ts",
+    "receipt": {
+      "content": [
+        {
+          "type": "text",
+          "text": "Released c:/users/tkand/appdata/local/packages/openai.codex_2p2nqsd0c76g0/localcache/local/dinobot/source/test/tui-dag-screen.test.ts."
+        }
+      ],
+      "details": {
+        "claims": [
+          {
+            "key": "c:/users/tkand/appdata/local/packages/openai.codex_2p2nqsd0c76g0/localcache/local/dinobot/source/test/tui-dag-screen.test.ts",
+            "holder": "conversation:296641",
+            "intent": "dag-display-author: scoped UI model/reasoning implementation and evidence",
+            "token": 1488,
+            "acquiredAt": 1794198857650,
+            "expiresAt": 1794201257650,
+            "executionObservedAt": 1794199169241
+          }
+        ],
+        "fenced": [],
+        "unfenced": []
+      },
+      "diagnostics": []
+    }
+  }
+]

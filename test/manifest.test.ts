@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { Type } from "@earendil-works/pi-ai";
 import { channelCatalog } from "../src/channels/index.ts";
-import { type Catalogs, type Manifest, ManifestError, parseManifest } from "../src/manifest.ts";
+import { type Catalogs, type Manifest, ManifestError, parseManifest, prepareManifest } from "../src/manifest.ts";
 import { definePlugin, loadPlugin } from "../src/plugins/types.ts";
 import type { CommandSpec } from "../src/core/research.ts";
 
@@ -20,6 +20,27 @@ const broken = definePlugin({
 	},
 });
 const catalogs: Catalogs = { channels: channelCatalog, plugins: { jira, broken } };
+
+test("preparing a manifest validates plugin config without opening plugins", async () => {
+	let opened = 0;
+	let closed = 0;
+	const probe = definePlugin({
+		id: "probe",
+		config: Type.Object({ value: Type.String() }),
+		load: () => {
+			opened++;
+			return { tools: [], close: async () => { closed++; } };
+		},
+	});
+	const testCatalogs = { channels: channelCatalog, plugins: { probe, broken } };
+	await expect(prepareManifest(manifest({ plugins: { probe: {} } }), testCatalogs)).rejects.toThrow("plugins.probe");
+	const prepared = await prepareManifest(manifest({ plugins: { probe: { value: "ok" }, broken: {} } }), testCatalogs);
+	expect(prepared.config.dataDir).toBe(".data");
+	expect(opened).toBe(0);
+	await expect(prepared.load()).rejects.toThrow("plugins.broken: cannot connect");
+	expect(opened).toBe(1);
+	expect(closed).toBe(1);
+});
 
 test("research code profiles require explicit bounded trusted-local command authority", async () => {
 	const profile: CommandSpec = {
@@ -117,7 +138,7 @@ describe("customer manifest", () => {
 		expect(parsed.toolMode).toBe("codemode-only");
 		expect(parsed.channels.map((channel) => channel.name)).toEqual(["http"]);
 		expect(parsed.plugins.map((plugin) => plugin.tools.map((tool) => tool.name))).toEqual([["jira_search"], []]);
-		expect(parsed.plugins[1]!.skillPackages?.map((skill) => skill.name)).toEqual(["programming", "optimization", "debugging", "clarification", "research", "herdr", "dinobot", "writing", "frontend-craft", "explanation", "slack-setup"]);
+		expect(parsed.plugins[1]!.skillPackages?.map((skill) => skill.name)).toEqual(["programming", "optimization", "debugging", "clarification", "research", "delivery", "herdr", "dinobot", "writing", "frontend-craft", "explanation", "slack-setup"]);
 	});
 
 	test("a disabled bot needs no channels", async () => {
@@ -131,7 +152,7 @@ describe("customer manifest", () => {
 			plugins: (await import("../src/plugins/index.ts")).pluginCatalog,
 		});
 		expect(parsed.plugins.map((plugin) => plugin.id)).toEqual(["image_gen", "web", "skills"]);
-		expect(parsed.plugins[2]!.catalog?.map((skill) => skill.name)).toEqual(["programming", "optimization", "debugging", "clarification", "research", "herdr", "dinobot", "writing", "frontend-craft", "explanation", "slack-setup"]);
+		expect(parsed.plugins[2]!.catalog?.map((skill) => skill.name)).toEqual(["programming", "optimization", "debugging", "clarification", "research", "delivery", "herdr", "dinobot", "writing", "frontend-craft", "explanation", "slack-setup"]);
 	});
 
 	test("reports every problem at once", async () => {
@@ -154,11 +175,11 @@ describe("customer manifest", () => {
 
 	test("disables known commands and rejects unknown names", async () => {
 		expect((await parseManifest(manifest(), catalogs)).commands).toEqual({ disabled: [] });
-		expect((await parseManifest(manifest({ commands: { disabled: ["login", "logout"] } }), catalogs)).commands).toEqual({
-			disabled: ["login", "logout"],
+		expect((await parseManifest(manifest({ commands: { disabled: ["login", "logout", "slack"] } }), catalogs)).commands).toEqual({
+			disabled: ["login", "logout", "slack"],
 		});
 		expect(await problems(manifest({ commands: { disabled: ["login", "lgout"] } }))).toEqual([
-			'commands.disabled: unknown command "lgout" (available: accounts, fast, help, login, logout, model, plugins, reasoning, report, search, sessions, setup, skills)',
+			'commands.disabled: unknown command "lgout" (available: accounts, fast, help, login, logout, model, plugins, reasoning, report, search, sessions, setup, skills, slack)',
 		]);
 	});
 

@@ -9,7 +9,7 @@ import { type Conversation, type EntryRecord, type JsonObject, MemoryStorage, ty
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { openBot, type Bot } from "../src/core/bot.ts";
 import { DISABLED_MEMORY, type MemoryConfig } from "../src/core/memory/config.ts";
-import { CURATOR_MARKER } from "../src/core/memory/curator.ts";
+import { CURATOR_MARKER, preEpochAdoptionWatermark } from "../src/core/memory/curator.ts";
 import { NOTE_PREFIX } from "../src/core/memory/recall.ts";
 import { addAuto, MemoryDoc, mutate } from "../src/core/memory/store.ts";
 import { CuratorDoc } from "../src/core/memory/window.ts";
@@ -83,6 +83,20 @@ async function entries(conversation: Conversation): Promise<EntryRecord[]> {
 }
 
 const memory = (bot: Bot) => bot.harness.snapshot(MemoryDoc, context);
+
+test("curator: a long pre-epoch history is adopted from one bounded watermark probe", async () => {
+	const requestedLimits: number[] = [];
+	const entry = (id: number) => ({ id, model: [{ role: "user", timestamp: 10 }] }) as unknown as EntryRecord;
+	const items = Array.from({ length: 21 }, (_, index) => entry(40 - index));
+	const conversation = {
+		entries: async (_query: unknown, limit: number) => {
+			requestedLimits.push(limit);
+			return { items, next: { after: items.at(-1)!.id } };
+		},
+	} as unknown as Conversation;
+	expect(await preEpochAdoptionWatermark(conversation, 20, context)).toBe(40);
+	expect(requestedLimits).toEqual([21]);
+});
 
 test("tools: project scope is per repository, team scope is shared, list and search cover both and label them", async () => {
 	const workspace = await directory();
@@ -240,7 +254,8 @@ test("curator: a store enabled later adopts existing threads without extracting 
 	await until(async () => after.curatorPrompts.length, (count) => count === 2, "new thread window");
 	expect(after.curatorPrompts[1]).toContain("fresh a");
 	const fresh = await after.bot.conversation("test", "T2", context);
-	expect((await after.bot.harness.snapshot(CuratorDoc, fresh.id, context))?.receipts.map((receipt) => [receipt.from, receipt.to])).toEqual([[0, 2]]);
+	const freshState = await until(() => after.bot.harness.snapshot(CuratorDoc, fresh.id, context), (value) => (value?.receipts.length ?? 0) === 1, "new thread receipt");
+	expect(freshState?.receipts.map((receipt) => [receipt.from, receipt.to])).toEqual([[0, 2]]);
 });
 
 test("curator: turns gained while extraction was disabled are adopted when it is enabled again", async () => {

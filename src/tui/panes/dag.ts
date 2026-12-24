@@ -310,6 +310,18 @@ function blockers(view: DagView, node: DagNodeView): string[] {
 
 const ORCHESTRATOR = "orchestrator";
 
+/** Configuration, not execution telemetry. Old projections may not identify a pending verifier's executor. */
+export function dagModelText(node: DagNodeView, compact = false): string {
+	const executor = node.executor ?? (node.kind === "ask" || node.handle === ORCHESTRATOR ? "orchestrator" : node.handle === "check" || node.handle?.startsWith("check:") ? "check" : undefined);
+	if (executor === "orchestrator" || executor === "check") return `model/reasoning: n/a (${executor}, no model child)`;
+	const route = researchText(node.route ?? "");
+	const inherited = route === "" || route === "inherit";
+	const model = inherited ? (compact ? "inherit/?" : "inherited (value unknown)") : route;
+	const reasoning = node.reasoning === undefined ? (compact ? "inherit/?" : "inherited (value unknown)") : researchText(node.reasoning);
+	if (compact) return `plan model: ${fit(model, 28)} · reasoning: ${fit(reasoning, 16)}`;
+	return `model (plan): ${model} · reasoning (plan): ${reasoning} · actual execution: unknown`;
+}
+
 function metaText(view: DagView, node: DagNodeView, state: DagDisplayState, live: DagLive): string {
 	const child = childOf(node, live);
 	switch (state) {
@@ -368,6 +380,8 @@ function nodeLine(view: DagView, node: DagNodeView, spine: readonly Segment[], i
 		if (!row.place(node.id, name)) return false;
 		const padding = " ".repeat(Math.max(0, idColumns - visibleWidth(node.id)));
 		if (padding !== "" && row.fits(`${padding}${GAP}`)) row.add(padding);
+		// Keep configured settings ahead of a potentially long title. Old-server rows retain their layout.
+		if ((node.executor === "subagent" || node.route !== undefined || node.reasoning !== undefined) && !row.place(dagModelText(node, true), color.gray)) return false;
 		if (node.title !== "" && !row.place(node.title, faded ? color.grayBright : color.textSecondary)) return false;
 		if (node.parents.length > 0) {
 			const deps = depsText(view, node, row.room - GAP.length);

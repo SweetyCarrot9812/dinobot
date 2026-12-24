@@ -3,7 +3,8 @@ import type { Context } from "@earendil-works/chord";
 import { defineDoc, type ConversationId, type Cursor, type Harness, type TaskId, type Tx } from "@earendil-works/pi-durable";
 import { observeNativeProcessQuiescence } from "@earendil-works/pi-durable/env/node";
 import { ClaimsDoc, NATIVE_QUARANTINE_REASONS, unfence, type Claim } from "./claims.ts";
-import { cleanupOwnerClaimsTx, NativeProvenanceDoc, OwnerClaimsDoc, type NativeCall } from "./claim-cleanup.ts";
+import { refreshClaimActivityTx } from "./claim-activity.ts";
+import { cleanupOwnerClaimsTx, nativeAcquiredTokens, NativeProvenanceDoc, OwnerClaimsDoc, type NativeCall } from "./claim-cleanup.ts";
 import { RunDoc } from "./dag.ts";
 import { WorkDoc, WorkspaceCoordDoc } from "./verification.ts";
 
@@ -42,13 +43,14 @@ export type ReconcileResult =
 	| { status: "refused"; error: string; blockers: string[]; required?: TokenRef[]; calls: QuarantinedCall[] };
 
 /** Session audit trail of operator reconciliations, newest last. */
-export const ClaimReconcileAuditDoc = defineDoc<{ entries: { at: number; actor: string; note: string; released: Claim[]; unfenced?: Claim[]; retained: Claim[]; calls: { conversationId: number; taskId: string; evidence: { nonce: string; evidence: string }[] }[] }[] }>({
+export const ClaimReconcileAuditDoc = defineDoc<{ entries: { at: number; actor: string; note: string; snapshot?: string; released: Claim[]; unfenced?: Claim[]; retained: Claim[]; calls: { conversationId: number; taskId: string; evidence: { nonce: string; evidence: string }[] }[] }[] }>({
 	kind: "dinobot.claims.reconcile-audit", version: 1, scope: "session", initial: () => ({ entries: [] }),
 });
 
 const same = (a: TokenRef, b: TokenRef) => a.key === b.key && a.holder === b.holder && a.token === b.token;
 const ref = (claim: TokenRef): TokenRef => ({ key: claim.key, holder: claim.holder, token: claim.token });
-const sortRefs = (refs: TokenRef[]) => [...refs].sort((a, b) => a.token - b.token || a.key.localeCompare(b.key) || a.holder.localeCompare(b.holder));
+const compareRefs = (a: TokenRef, b: TokenRef) => a.token - b.token || a.key.localeCompare(b.key) || a.holder.localeCompare(b.holder);
+const sortRefs = (refs: TokenRef[]) => [...refs].sort(compareRefs);
 
 type Owner = { conversationId: number; runId: string; nodeId: string; runnerId: string; attempt: number };
 type Journal = {
@@ -60,33 +62,82 @@ type Journal = {
 	owners: { token: TokenRef; owner: Owner }[];
 };
 
+type OwnershipClaim = ReturnType<typeof OwnerClaimsDoc.definition.initial>["claims"][number];
+type ReadTask = (taskId: TaskId) => Promise<{ state: { status: string } } | undefined>;
+
+// Token numbers are a fast first cut only. A stale holder or key must never match a current grant.
+function claimLookup(claims: Claim[]) {
+	const buckets = Map.groupBy(claims, claim => claim.token);
+	return (token: TokenRef) => buckets.get(token.token)?.find(claim => same(claim, token));
+}
+
+async function collectConversation(
+	journal: Journal,
+	conversationId: ConversationId,
+	calls: readonly NativeCall[],
+	owners: readonly OwnershipClaim[],
+	readTask: ReadTask,
+	onlyLinkedCalls: boolean,
+	held = (token: TokenRef) => journal.claims.some(claim => same(claim, token)),
+): Promise<void> {
+	for (const call of calls) {
+		let linked = false;
+		for (const token of [...call.tokens, ...nativeAcquiredTokens(call)]) {
+			if (!held(token)) continue;
+			linked = true;
+			journal.snapshots.push({ token: ref(token), quarantined: token.quarantined });
+		}
+		if (call.phase !== "unknown" || (onlyLinkedCalls && !linked)) continue;
+		const task = Number.isSafeInteger(Number(call.taskId)) ? await readTask(Number(call.taskId) as TaskId) : undefined;
+		journal.calls.push({ conversationId, call: JSON.parse(JSON.stringify(call)) as NativeCall, task: task === undefined ? "missing" : task.state.status === "terminal" ? "terminal" : "running" });
+	}
+	for (const owned of owners) if (held(owned.claim)) {
+		journal.owners.push({ token: ref(owned.claim), owner: { conversationId: Number(conversationId), runId: owned.runId, nodeId: owned.nodeId, runnerId: owned.runnerId, attempt: owned.attempt } });
+	}
+}
+
 /** Every quarantined claim, its provenance and owners, and every UNKNOWN native call, read in one transaction. */
-async function readJournalTx(tx: Tx): Promise<Journal> {
+async function readJournalTx(tx: Tx, forReport = false): Promise<Journal> {
 	const claims = (await tx.doc(ClaimsDoc)).claims.filter(claim => claim.quarantined !== undefined).map(claim => ({ ...claim }));
-	const held = (token: TokenRef) => claims.some(claim => same(claim, token));
 	const journal: Journal = { claims, calls: [], snapshots: [], owners: [] };
+	const lookup = forReport ? claimLookup(claims) : undefined;
+	const held = lookup && ((token: TokenRef) => lookup(token) !== undefined);
 	let cursor: Cursor | undefined;
 	do {
 		const page = await tx.scanConversations({}, 128, cursor);
 		for (const conversation of page.items) {
-			for (const call of (await tx.doc(NativeProvenanceDoc, conversation.id)).calls) {
-				for (const token of [...call.tokens, ...(call.acquiredTokens ?? [])]) if (held(token)) journal.snapshots.push({ token: ref(token), quarantined: token.quarantined });
-				if (call.phase !== "unknown") continue;
-				const task = Number.isSafeInteger(Number(call.taskId)) ? await tx.task(Number(call.taskId) as TaskId) : undefined;
-				journal.calls.push({ conversationId: conversation.id, call: JSON.parse(JSON.stringify(call)) as NativeCall, task: task === undefined ? "missing" : task.state.status === "terminal" ? "terminal" : "running" });
-			}
-			for (const owned of (await tx.doc(OwnerClaimsDoc, conversation.id)).claims) if (held(owned.claim)) {
-				journal.owners.push({ token: ref(owned.claim), owner: { conversationId: Number(conversation.id), runId: owned.runId, nodeId: owned.nodeId, runnerId: owned.runnerId, attempt: owned.attempt } });
-			}
+			const provenance = await tx.doc(NativeProvenanceDoc, conversation.id);
+			const owners = await tx.doc(OwnerClaimsDoc, conversation.id);
+			await collectConversation(journal, conversation.id, provenance.calls, owners.claims, id => tx.task(id), false, held);
 		}
 		cursor = page.next;
 	} while (cursor);
 	return journal;
 }
 
+/** Discovery only. Positive results still go through the complete reconciliation transaction and its CAS. */
+async function readAutoJournal(harness: Harness, seeds: readonly TokenRef[], context: Context): Promise<Journal> {
+	const claims = (await harness.snapshot(ClaimsDoc, context))?.claims.filter(claim => claim.quarantined !== undefined) ?? [];
+	const journal: Journal = { claims, calls: [], snapshots: [], owners: [] };
+	if (!claims.some(claim => seeds.some(seed => same(claim, seed)))) return journal;
+	let cursor: Cursor | undefined;
+	do {
+		context.abortSignal?.throwIfAborted();
+		const page = await harness.commit(tx => tx.scanConversations({}, 32, cursor), context);
+		for (const { id } of page.items) {
+			const provenance = await harness.snapshot(NativeProvenanceDoc, id, context);
+			const owners = await harness.snapshot(OwnerClaimsDoc, id, context);
+			await collectConversation(journal, id, provenance?.calls ?? [], owners?.claims ?? [], taskId => harness.getTask(taskId, context), true);
+		}
+		cursor = page.next;
+		if (cursor !== undefined) await new Promise<void>(resolve => setImmediate(resolve));
+	} while (cursor !== undefined);
+	return journal;
+}
+
 /** Per-call OS evidence. A nonce already settled canonically keeps that receipt; nothing else is inferred. */
-async function assess(journal: Journal, observe: ObserveQuiescence): Promise<QuarantinedCall[]> {
-	return Promise.all(journal.calls.map(async ({ conversationId, call, task }) => {
+async function assess(calls: Journal["calls"], observe: ObserveQuiescence): Promise<QuarantinedCall[]> {
+	return Promise.all(calls.map(async ({ conversationId, call, task }) => {
 		const events = call.processes ?? [];
 		const processes: QuarantinedProcess[] = await Promise.all(events.filter(e => e.phase === "admitted").map(async admitted => {
 			const started = events.find(e => e.phase === "started" && e.nonce === admitted.nonce);
@@ -113,7 +164,7 @@ function closure(journal: Journal, seed: TokenRef[]): { tokens: TokenRef[]; call
 	for (let grew = true; grew;) {
 		grew = false;
 		journal.calls.forEach(({ call }, index) => {
-			const refs = [...call.tokens, ...(call.acquiredTokens ?? [])];
+			const refs = [...call.tokens, ...nativeAcquiredTokens(call)];
 			if (calls.has(index) || !refs.some(token => tokens.some(held => same(held, token)))) return;
 			calls.add(index); grew = true;
 			for (const token of refs) {
@@ -129,9 +180,12 @@ function closure(journal: Journal, seed: TokenRef[]): { tokens: TokenRef[]; call
 function tokenBlockers(journal: Journal, token: TokenRef): string[] {
 	const claim = journal.claims.find(c => same(c, token))!;
 	if (journal.owners.some(o => same(o.token, token))) return []; // the owning DAG node's cleanup decides
+	return directBlockers(claim, journal.snapshots.filter(s => same(s.token, token)));
+}
+
+function directBlockers(claim: Claim, snapshots: Journal["snapshots"]): string[] {
 	const blockers: string[] = [];
 	if (!NATIVE_QUARANTINE_REASONS.includes(claim.quarantined!)) blockers.push(`token ${claim.token} is quarantined by "${claim.quarantined}", not native process provenance`);
-	const snapshots = journal.snapshots.filter(s => same(s.token, token));
 	if (!snapshots.length) blockers.push(`token ${claim.token} has no recorded native call`);
 	for (const reason of new Set(snapshots.map(s => s.quarantined).filter(r => r !== undefined && !NATIVE_QUARANTINE_REASONS.includes(r)))) blockers.push(`token ${claim.token} was earlier quarantined by "${reason}"`);
 	return blockers;
@@ -146,25 +200,87 @@ function nextStep(release: QuarantinedClaim["release"], blockers: string[], requ
 	return "No OS evidence proves the recorded tree exited. It stays quarantined; a reboot after the recorded boot identity (Windows) or an empty process group (POSIX) is the remaining proof.";
 }
 
+function scopeBlockers(tokens: TokenRef[], calls: QuarantinedCall[], blockersFor: (token: TokenRef) => string[]): string[] {
+	return [...new Set([
+		...tokens.flatMap(blockersFor),
+		...calls.flatMap(call => call.blockers.map(b => `task ${call.taskId}: ${b}`)),
+	])];
+}
+
 function report(journal: Journal, calls: QuarantinedCall[]): QuarantineReport {
+	// Only held tokens connect UNKNOWN calls. Historical snapshots affect blockers, never connectivity.
+	const lookup = claimLookup(journal.claims);
+	const owned = new Set(journal.owners.map(o => lookup(o.token)));
+	const snapshots = Map.groupBy(journal.snapshots, s => lookup(s.token));
+	const blockersFor = (token: TokenRef) => {
+		const claim = lookup(token)!;
+		return owned.has(claim) ? [] : directBlockers(claim, snapshots.get(claim) ?? []);
+	};
+	const links = new Map(journal.claims.map(claim => [claim, [] as number[]]));
+	const members = journal.calls.map(({ call }, index) => {
+		const linked = new Set<Claim>();
+		for (const token of [...call.tokens, ...nativeAcquiredTokens(call)]) {
+			const claim = lookup(token);
+			if (claim) linked.add(claim);
+		}
+		for (const claim of linked) links.get(claim)!.push(index);
+		return linked;
+	});
+
+	type Diagnosis = Pick<QuarantinedClaim, "required" | "calls" | "blockers">;
+	function summarize(required: TokenRef[], indices: number[]): Diagnosis {
+		const scoped = indices.map(i => calls[i]!);
+		return {
+			required,
+			calls: scoped.map(({ conversationId, taskId }) => ({ conversationId, taskId })),
+			blockers: scopeBlockers(required, scoped, blockersFor),
+		};
+	}
+	// Grants normally have unique fencing numbers. For duplicate or collation-equivalent identities
+	// preserve the original seed-specific multiplicity and stable order, even in a malformed journal.
+	const tied = sortRefs(journal.claims).some((claim, i, sorted) => i > 0 && compareRefs(claim, sorted[i - 1]!) === 0);
+	const cache = new Map<Claim, Diagnosis>();
+	function diagnose(seed: Claim): Diagnosis {
+		if (tied) {
+			const scope = closure(journal, [seed]);
+			return summarize(scope.tokens, scope.calls);
+		}
+		const existing = cache.get(seed);
+		if (existing) return existing;
+		const component = new Set([seed]);
+		const indices = new Set<number>();
+		// Set iteration visits newly added claims, so each edge is followed once in each direction.
+		for (const claim of component) {
+			for (const index of links.get(claim)!) {
+				if (indices.has(index)) continue;
+				indices.add(index);
+				for (const other of members[index]!) component.add(other);
+			}
+		}
+		const required = sortRefs([...component].map(ref));
+		const diagnosis = summarize(required, [...indices].sort((a, b) => a - b));
+		for (const claim of component) cache.set(claim, diagnosis);
+		return diagnosis;
+	}
 	return {
 		calls,
 		quarantined: journal.claims.map(claim => {
-			const scope = closure(journal, [claim]);
-			const blockers = [...new Set([
-				...scope.tokens.flatMap(token => tokenBlockers(journal, token)),
-				...scope.calls.flatMap(index => calls[index]!.blockers.map(b => `task ${calls[index]!.taskId}: ${b}`)),
-			])];
-			const release = journal.owners.some(o => same(o.token, claim)) ? "owner-cleanup" as const : "direct" as const;
-			return { claim, release, reconcilable: blockers.length === 0, blockers, next: nextStep(release, blockers, scope.tokens), required: scope.tokens, calls: scope.calls.map(index => ({ conversationId: calls[index]!.conversationId, taskId: calls[index]!.taskId })) };
+			const diagnosis = diagnose(claim);
+			const release = owned.has(lookup(claim)) ? "owner-cleanup" as const : "direct" as const;
+			const { required, blockers } = diagnosis;
+			// Public report arrays are mutable. Do not alias another claim's evidence.
+			return {
+				claim, release, reconcilable: blockers.length === 0, blockers: [...blockers],
+				next: nextStep(release, blockers, required), required: required.map(ref), calls: diagnosis.calls.map(c => ({ ...c })),
+			};
 		}),
 	};
 }
 
 /** Read-only diagnosis: why each claim is quarantined and the safe next action. */
 export async function quarantineReport(harness: Harness, context: Context, observe: ObserveQuiescence = observeNativeProcessQuiescence): Promise<QuarantineReport> {
-	const journal = await harness.commit(tx => readJournalTx(tx), context);
-	return report(journal, await assess(journal, observe));
+	const journal = await harness.commit(tx => readJournalTx(tx, true), context);
+	return report(journal, await assess(journal.calls, observe));
 }
 
 const fingerprint = (journal: Journal, scope: { tokens: TokenRef[]; calls: number[] }) => JSON.stringify([
@@ -193,7 +309,7 @@ export async function reconcileQuarantine(harness: Harness, request: ReconcileRe
 	const missing = requested.filter(token => !journal.claims.some(claim => same(claim, token)));
 	if (missing.length) return { status: "refused", error: "token_mismatch", blockers: missing.map(t => `token ${t.token} (${t.key} held by ${t.holder}) is not a current quarantined claim`), calls: [] };
 	const scope = closure(journal, requested);
-	const calls = await assess(journal, observe);
+	const calls = await assess(journal.calls, observe);
 	const scoped = scope.calls.map(index => calls[index]!);
 	if (JSON.stringify(scope.tokens) !== JSON.stringify(requested)) return { status: "refused", error: "token_set_mismatch", blockers: ["the quarantine closure differs from the requested tokens; name exactly the required set"], required: scope.tokens, calls: scoped };
 	const blockers = [...new Set(report(journal, calls).quarantined.filter(entry => requested.some(token => same(entry.claim, token))).flatMap(entry => entry.blockers))];
@@ -218,7 +334,10 @@ export async function reconcileQuarantine(harness: Harness, request: ReconcileRe
 		const claims = await tx.doc(ClaimsDoc);
 		const before = claims.claims.filter(claim => requested.some(token => same(claim, token))).map(claim => ({ ...claim }));
 		const direct = requested.filter(token => !current.owners.some(o => same(o.token, token)));
-		for (const token of direct) unfence(claims, token, at);
+		for (const token of direct) {
+			await refreshClaimActivityTx(tx, { key: token.key }, observe, at);
+			unfence(claims, token, at);
+		}
 		const owners = current.owners.filter(o => requested.some(token => same(o.token, token))).map(o => o.owner);
 		for (const owner of owners.filter((o, i) => owners.findIndex(p => JSON.stringify(p) === JSON.stringify(o)) === i)) await replayOwnerCleanupTx(tx, owner, requested);
 		const remaining = (await tx.doc(ClaimsDoc)).claims;
@@ -229,6 +348,73 @@ export async function reconcileQuarantine(harness: Harness, request: ReconcileRe
 		(await tx.doc(ClaimReconcileAuditDoc)).entries.push({ at, actor, note, released, unfenced, retained, calls: scoped.map(c => ({ conversationId: c.conversationId, taskId: c.taskId, evidence: c.processes.map(p => ({ nonce: p.nonce, evidence: p.evidence.evidence })) })) });
 		return { status: "reconciled" as const, released, unfenced, retained, calls: scoped };
 	}, context);
+}
+
+export type NativeCallRef = { conversationId: number; taskId: string };
+export type TokenlessReconcileRequest = { calls: NativeCallRef[]; snapshot: string; actor: string; note: string };
+
+/** Offline-only, exact-call reconciliation. No token closure, abandonment or automatic invocation. */
+async function tokenlessStateTx(tx: Tx, requested: NativeCallRef[]) {
+ const journal = await readJournalTx(tx);
+ const selected = [];
+ const blockers: string[] = [];
+ if (!requested.length || requested.length > 1000 || new Set(requested.map(c => c.conversationId + ":" + c.taskId)).size !== requested.length) blockers.push("exact_unique_calls_required");
+ const coord = await tx.doc(WorkspaceCoordDoc);
+ for (const target of requested) {
+  if (!Number.isSafeInteger(target.conversationId) || target.conversationId <= 0 || !/^[1-9][0-9]*$/.test(target.taskId) || !Number.isSafeInteger(Number(target.taskId))) { blockers.push("invalid_call_ref"); continue; }
+  const conversationId = target.conversationId as ConversationId;
+  const matches = (await tx.doc(NativeProvenanceDoc, conversationId)).calls.filter(c => c.taskId === target.taskId && c.kind === "process");
+  const task = await tx.task(Number(target.taskId) as TaskId);
+  const leases = coord.leases.filter(l => l.id === "native:" + target.taskId + ":process");
+  if (matches.length !== 1 || matches[0]!.phase !== "unknown") { blockers.push("exact_unknown_process_call_required"); continue; }
+  const call = JSON.parse(JSON.stringify(matches[0]!)) as NativeCall;
+  if (call.tokens.length || nativeAcquiredTokens(call).length) blockers.push("call_is_not_tokenless");
+  if (!task || task.conversationId !== conversationId || task.state.status !== "terminal") blockers.push("terminal_owned_task_required");
+  const lease = leases[0];
+  if (leases.length !== 1 || !lease || lease.conversationId !== String(conversationId) || lease.taskId !== call.taskId || lease.workId !== "" || lease.reason !== "native process provenance" || lease.phase !== "blocked-unknown") blockers.push("exact_native_lease_required");
+  const events = call.processes ?? [];
+  const admitted = events.filter(e => e.phase === "admitted");
+  if (!admitted.length || new Set(admitted.map(e => e.nonce)).size !== admitted.length || events.some(e => !admitted.some(a => a.nonce === e.nonce)) || admitted.some(a => events.filter(e => e.phase === "started" && e.nonce === a.nonce).length !== 1)) blockers.push("complete_process_identities_required");
+  for (const event of events) {
+   if (typeof event.nonce !== "string" || !event.nonce || (event.phase === "started" && (!Number.isSafeInteger(event.pid) || event.pid! <= 0 || typeof event.startTime !== "string" || !event.startTime))) blockers.push("invalid_process_identity");
+   if (event.phase === "settled" && event.canonical && !events.some(s => s.phase === "started" && s.nonce === event.nonce && s.pid === event.pid && s.startTime === event.startTime)) blockers.push("canonical_identity_mismatch");
+  }
+  selected.push({ conversationId, call, task, leases: leases.map(l => ({ ...l })) });
+ }
+ const scope = { tokens: [], calls: journal.calls.flatMap((c, i) => requested.some(r => r.conversationId === Number(c.conversationId) && r.taskId === c.call.taskId && c.call.kind === "process") ? [i] : []) };
+ const maintenance = await maintenanceStateTx(tx, journal, scope);
+ if (maintenance.tasks.some(t => t.status !== "terminal")) blockers.push("related_tasks_must_be_terminal");
+ return { selected, maintenance, blockers, journal: { claims: [], snapshots: [], owners: [], calls: selected.map(s => ({ conversationId: s.conversationId, call: s.call, task: s.task?.state.status === "terminal" ? "terminal" as const : s.task ? "running" as const : "missing" as const })) } satisfies Journal };
+}
+const tokenlessSnapshot = (state: Awaited<ReturnType<typeof tokenlessStateTx>>) => createHash("sha256").update(JSON.stringify([state.selected, state.maintenance, state.blockers])).digest("hex");
+
+export async function planTokenlessReconciliation(harness: Harness, requested: NativeCallRef[], context: Context, observe: ObserveQuiescence = observeNativeProcessQuiescence) {
+ const state = await harness.commit(tx => tokenlessStateTx(tx, requested), context);
+ const calls = await assess(state.journal.calls, observe);
+ return { snapshot: tokenlessSnapshot(state), calls, blockers: [...new Set([...state.blockers, ...calls.flatMap(c => c.blockers)])] };
+}
+
+/** Exclusive offline caller only. Evidence is collected here, never supplied in request JSON. */
+export async function reconcileTokenlessCalls(harness: Harness, request: TokenlessReconcileRequest, context: Context, observe: ObserveQuiescence = observeNativeProcessQuiescence, now = Date.now) {
+ const actor = request.actor.trim(); const note = request.note.trim();
+ if (!actor || !note || actor.length > MAX_ACTOR_LENGTH || note.length > MAX_NOTE_LENGTH) return { status: "refused" as const, error: "actor_and_note_required" };
+ const plan = await planTokenlessReconciliation(harness, request.calls, context, observe);
+ if (plan.snapshot !== request.snapshot) return { status: "refused" as const, error: "snapshot_mismatch" };
+ if (plan.blockers.length) return { status: "refused" as const, error: "not_proven_quiescent", blockers: plan.blockers };
+ return harness.commit(async tx => {
+  const current = await tokenlessStateTx(tx, request.calls);
+  if (tokenlessSnapshot(current) !== request.snapshot) return { status: "refused" as const, error: "changed_during_reconcile" };
+  const at = now();
+  for (const { conversationId, call } of current.selected) {
+   const target = (await tx.doc(NativeProvenanceDoc, conversationId)).calls.find(c => c.taskId === call.taskId && c.kind === "process")!;
+   const evidence = plan.calls.find(c => c.conversationId === Number(conversationId) && c.taskId === call.taskId)!.processes.map(p => ({ nonce: p.nonce, evidence: p.evidence.evidence }));
+   target.phase = "reconciled"; target.reconciled = { at, actor, note, evidence };
+  }
+  const coord = await tx.doc(WorkspaceCoordDoc);
+  coord.leases = coord.leases.filter(l => !current.selected.some(s => l.id === "native:" + s.call.taskId + ":process"));
+  (await tx.doc(ClaimReconcileAuditDoc)).entries.push({ at, actor, note, snapshot: request.snapshot, released: [], unfenced: [], retained: [], calls: plan.calls.map(c => ({ conversationId: c.conversationId, taskId: c.taskId, evidence: c.processes.map(p => ({ nonce: p.nonce, evidence: p.evidence.evidence })) })) });
+  return { status: "reconciled" as const, calls: plan.calls };
+ }, context);
 }
 
 /** Deliberately not a quiescence assertion. Only the offline maintenance command exposes this operation. */
@@ -275,7 +461,7 @@ function abandonmentBlockers(state: Awaited<ReturnType<typeof abandonmentJournal
  for (const token of scope.tokens) {
   const claim = journal.claims.find(c => same(c, token))!;
   // Every released token must have its own assessed UNKNOWN provenance; a valid sibling cannot authorize it.
-  if (!scope.calls.some(i => { const call = journal.calls[i]!.call; return [...call.tokens, ...(call.acquiredTokens ?? [])].some(t => same(t, token)); })) blockers.push(`token ${token.token} has no recorded UNKNOWN call`);
+  if (!scope.calls.some(i => { const call = journal.calls[i]!.call; return [...call.tokens, ...nativeAcquiredTokens(call)].some(t => same(t, token)); })) blockers.push(`token ${token.token} has no recorded UNKNOWN call`);
   if (journal.owners.some(o => same(o.token, token))) blockers.push("DAG-owned tokens cannot be abandoned by maintenance");
   if (!legacyReason(claim.quarantined!)) blockers.push("unsupported quarantine cause");
   for (const snapshot of journal.snapshots.filter(s => same(s.token, token))) if (snapshot.quarantined && !legacyReason(snapshot.quarantined)) blockers.push("unsupported earlier quarantine cause");
@@ -298,7 +484,7 @@ function abandonmentBlockers(state: Awaited<ReturnType<typeof abandonmentJournal
 }
 
 export async function planQuarantineAbandonment(harness: Harness, tokens: TokenRef[], context: Context, observe: ObserveQuiescence = observeNativeProcessQuiescence) {
- const state = await abandonmentJournal(harness, tokens, context); const calls = await assess(state.journal, observe);
+ const state = await abandonmentJournal(harness, tokens, context); const calls = await assess(state.journal.calls, observe);
  return { snapshot: abandonmentSnapshot(state), required: state.scope.tokens, blockers: abandonmentBlockers(state, tokens, calls), calls: state.scope.calls.map(i => calls[i]!), acceptance: ABANDONMENT_ACCEPTANCE };
 }
 
@@ -309,7 +495,7 @@ export async function abandonQuarantine(harness: Harness, request: AbandonReques
  if (request.acceptance !== ABANDONMENT_ACCEPTANCE || !/^[a-f0-9]{64}$/.test(request.snapshot)) return { status: "refused" as const, error: "explicit_risk_acceptance_required" };
  const state = await abandonmentJournal(harness, request.tokens, context);
  if (abandonmentSnapshot(state) !== request.snapshot) return { status: "refused" as const, error: "snapshot_mismatch" };
- const calls = await assess(state.journal, observe);
+ const calls = await assess(state.journal.calls, observe);
  const blockers = abandonmentBlockers(state, request.tokens, calls);
  if (blockers.length) return { status: "refused" as const, error: "not_abandonable", blockers };
  const waived = [...new Set(state.scope.calls.flatMap(i => {
@@ -341,25 +527,49 @@ export async function abandonQuarantine(harness: Harness, request: AbandonReques
 export type AutoReconcileResult = { released: Claim[]; unfenced: Claim[]; blockers: string[] };
 /**
  * Evidence-gated reconcile of the fenced closures containing `seeds`, with no operator. Each closure goes through
- * reconcileQuarantine with exactly the token set the report requires, so every gate (OS quiescence of every recorded
+ * reconcileQuarantine with exactly the token set discovery found, so every gate (OS quiescence of every recorded
  * process, terminal task, native-only causes, owner cleanup, compare-and-swap) applies unchanged. A closure that is not
  * proven, or that changed or vanished concurrently, is left as it is and reported in `blockers`. Never throws for a
  * refusal; a failure to observe is a blocker, not a release.
  */
+export const AUTO_RECONCILE_INLINE_UNKNOWN_LIMIT = 64;
+let autoReconcileInFlight: Promise<AutoReconcileResult> | undefined;
+
+async function autoReconcileUnchecked(harness: Harness, seeds: readonly TokenRef[], note: string, context: Context, observe: ObserveQuiescence): Promise<AutoReconcileResult> {
+	const result: AutoReconcileResult = { released: [], unfenced: [], blockers: [] };
+	const journal = await readAutoJournal(harness, seeds, context);
+	const done = new Set<string>();
+	for (const claim of journal.claims) {
+		if (!seeds.some(seed => same(seed, claim))) continue;
+		const scope = closure(journal, [claim]);
+		const id = JSON.stringify(scope.tokens);
+		if (done.has(id)) continue;
+		done.add(id);
+		const calls = await assess(scope.calls.map(index => journal.calls[index]!), observe);
+		const blockers = scopeBlockers(scope.tokens, calls, token => tokenBlockers(journal, token));
+		if (blockers.length) { result.blockers.push(...blockers.map(b => `token ${claim.token}: ${b}`)); continue; }
+		const outcome = await reconcileQuarantine(harness, { tokens: scope.tokens, actor: AUTO_RECONCILE_ACTOR, note }, context, observe);
+		if (outcome.status === "reconciled") { result.released.push(...outcome.released); result.unfenced.push(...outcome.unfenced); }
+		else result.blockers.push(...outcome.blockers.map(b => `token ${claim.token}: ${b}`));
+	}
+	return result;
+}
+
 export async function autoReconcile(harness: Harness, seeds: readonly TokenRef[], note: string, context: Context, observe: ObserveQuiescence = observeNativeProcessQuiescence): Promise<AutoReconcileResult> {
 	const result: AutoReconcileResult = { released: [], unfenced: [], blockers: [] };
 	if (!seeds.length) return result;
-	const report = await quarantineReport(harness, context, observe);
-	const done = new Set<string>();
-	for (const entry of report.quarantined) {
-		if (!seeds.some(seed => same(seed, entry.claim))) continue;
-		const id = JSON.stringify(entry.required);
-		if (done.has(id)) continue;
-		done.add(id);
-		if (!entry.reconcilable) { result.blockers.push(...entry.blockers.map(b => `token ${entry.claim.token}: ${b}`)); continue; }
-		const outcome = await reconcileQuarantine(harness, { tokens: entry.required, actor: AUTO_RECONCILE_ACTOR, note }, context, observe);
-		if (outcome.status === "reconciled") { result.released.push(...outcome.released); result.unfenced.push(...outcome.unfenced); }
-		else result.blockers.push(...outcome.blockers.map(b => `token ${entry.claim.token}: ${b}`));
+	const coordination = await harness.snapshot(WorkspaceCoordDoc, context);
+	const unknown = coordination?.leases.filter(lease => lease.phase === "blocked-unknown" && lease.id.startsWith("native:")).length ?? 0;
+	if (unknown > AUTO_RECONCILE_INLINE_UNKNOWN_LIMIT) {
+		result.blockers.push(`automatic quarantine scan deferred: ${unknown} unresolved native leases exceed the inline budget of ${AUTO_RECONCILE_INLINE_UNKNOWN_LIMIT}; coordination activity is still checked separately`);
+		return result;
 	}
-	return result;
+	if (autoReconcileInFlight) {
+		result.blockers.push("automatic quarantine scan already in progress; coordination activity is still checked separately");
+		return result;
+	}
+	const running = autoReconcileUnchecked(harness, seeds, note, context, observe);
+	autoReconcileInFlight = running;
+	try { return await running; }
+	finally { if (autoReconcileInFlight === running) autoReconcileInFlight = undefined; }
 }

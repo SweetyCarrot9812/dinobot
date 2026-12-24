@@ -1,4 +1,4 @@
-import type { AssistantMessage, JsonObject, Message, ToolResultMessage, Usage, UserMessage } from "@earendil-works/pi-ai";
+import type { AssistantMessage, JsonObject, JsonValue, Message, ToolResultMessage, Usage, UserMessage } from "@earendil-works/pi-ai";
 import type { EntryRecord, MessageChange, SnapshotEvent } from "@earendil-works/pi-durable";
 import {
 	KILL_TASK_TOOL,
@@ -86,6 +86,10 @@ export type ChatData = {
 	dirty: Set<string>;
 	structure: number;
 	seenEntries: Set<number>;
+	/** Model errors whose automatic retry was announced before their final assistant entry. */
+	pendingRetriedErrors: Map<string, number>;
+	/** Snapshot-resolved assistant entries whose error is the active retry's cause. */
+	retriedEntryIds: Set<EntryRecord["id"]>;
 	live: number[];
 	toolRows: Map<string, number>;
 	subagentRows: Map<string, number>;
@@ -117,6 +121,8 @@ export function createChatData(): ChatData {
 		dirty: new Set(),
 		structure: 0,
 		seenEntries: new Set(),
+		pendingRetriedErrors: new Map(),
+		retriedEntryIds: new Set(),
 		live: [],
 		toolRows: new Map(),
 		subagentRows: new Map(),
@@ -190,6 +196,35 @@ function notice(data: ChatData, text: string, level: NoticeLevel, elapsedMs?: nu
 		...(elapsedMs === undefined ? {} : { elapsedMs }),
 		...(metrics === undefined ? {} : { metrics }),
 	});
+}
+
+const retriedErrorText = (errorMessage: string): string => errorMessage || "model error";
+const retriedNoticeText = (errorMessage: string): string => `Model error; retrying automatically: ${errorMessage}`;
+
+function noteRetriedError(data: ChatData, errorMessage: string): void {
+	const noticeText = retriedErrorText(errorMessage);
+	data.pendingRetriedErrors.set(noticeText, (data.pendingRetriedErrors.get(noticeText) ?? 0) + 1);
+}
+
+function consumeRetriedError(data: ChatData, errorMessage: string): boolean {
+	const noticeText = retriedErrorText(errorMessage);
+	const count = data.pendingRetriedErrors.get(noticeText) ?? 0;
+	if (count === 0) return false;
+	if (count === 1) data.pendingRetriedErrors.delete(noticeText);
+	else data.pendingRetriedErrors.set(noticeText, count - 1);
+	return true;
+}
+
+function markLatestRetriedEntry(data: ChatData, entries: readonly EntryRecord[], errorMessage: string): void {
+	const noticeText = retriedErrorText(errorMessage);
+	for (let index = entries.length - 1; index >= 0; index--) {
+		const entry = entries[index];
+		const message = entry?.model?.[0] as Message | undefined;
+		if (entry?.kind !== "pi.assistant" || message?.role !== "assistant" || message.stopReason !== "error") continue;
+		if (retriedErrorText(message.errorMessage ?? "") !== noticeText) continue;
+		data.retriedEntryIds.add(entry.id);
+		return;
+	}
 }
 
 function setPhase(data: ChatData, phase: RunPhase, now: number, tool?: string): void {
@@ -445,7 +480,7 @@ function applyContentBlock(data: ChatData, contentIndex: number, content: Assist
 			}
 			const existing = liveBlock(data, contentIndex);
 			if (existing?.kind === "tool" && existing.callId === content.id) {
-				if (final && JSON.stringify(existing.args) !== JSON.stringify(content.arguments)) {
+				if (JSON.stringify(existing.args) !== JSON.stringify(content.arguments)) {
 					existing.args = content.arguments;
 					touch(data, existing);
 				}
@@ -475,6 +510,32 @@ function closeThinking(data: ChatData, contentIndex: number, now: number): void 
 			touch(data, block);
 		}
 	}
+}
+
+const isJsonObject = (value: JsonValue | undefined): value is JsonObject =>
+	typeof value === "object" && value !== null && !Array.isArray(value);
+
+function appendJsonString(value: JsonValue | undefined, path: readonly (string | number)[], delta: string): JsonValue {
+	if (path.length === 0) {
+		if (value !== undefined && typeof value !== "string") return value;
+		return `${value ?? ""}${delta}`;
+	}
+	const head = path[0];
+	if (head === undefined) return value ?? null;
+	const rest = path.slice(1);
+	if (typeof head === "number") {
+		const array: JsonValue[] = Array.isArray(value) ? [...value] : [];
+		array[head] = appendJsonString(array[head], rest, delta);
+		return array;
+	}
+	const object: JsonObject = isJsonObject(value) ? { ...value } : {};
+	object[head] = appendJsonString(object[head], rest, delta);
+	return object;
+}
+
+function appendedToolArguments(args: JsonObject, path: readonly (string | number)[], delta: string): JsonObject {
+	const next = appendJsonString(args, path, delta);
+	return isJsonObject(next) ? next : args;
 }
 
 export function applyMessageChanges(data: ChatData, changes: readonly MessageChange[], now: number): void {
@@ -511,13 +572,19 @@ export function applyMessageChanges(data: ChatData, changes: readonly MessageCha
 				setPhase(data, "thinking", now);
 				break;
 			}
-			case "toolcall_delta":
+			case "toolcall_delta": {
+				const block = liveBlock(data, change.contentIndex);
+				if (block?.kind === "tool") {
+					block.args = appendedToolArguments(block.args, change.path, change.delta);
+					touch(data, block);
+				}
 				break;
+			}
 		}
 	}
 }
 
-function applyAssistantMessage(data: ChatData, message: AssistantMessage, now: number, final: boolean): void {
+function applyAssistantMessage(data: ChatData, message: AssistantMessage, now: number, final: boolean, retried = false): void {
 	message.content.forEach((content, index) => applyContentBlock(data, index, content, now, final));
 	for (let index = message.content.length; index < data.live.length; index++) {
 		const row = data.live[index];
@@ -540,7 +607,11 @@ function applyAssistantMessage(data: ChatData, message: AssistantMessage, now: n
 		data.live = [];
 		const unconfigured = /^Provider is not configured: (.+)$/.exec(message.errorMessage ?? "");
 		if (message.stopReason === "error" && unconfigured) notice(data, `Not signed in to ${unconfigured[1]} yet. Run /login to connect it, then send again.`, "info");
-		else if (message.stopReason === "error") notice(data, message.errorMessage ?? "model error", "error");
+		else if (message.stopReason === "error") {
+			const errorText = retriedErrorText(message.errorMessage ?? "");
+			const retrying = retried || consumeRetriedError(data, errorText);
+			notice(data, retrying ? retriedNoticeText(errorText) : errorText, retrying ? "info" : "error");
+		}
 		else if (message.stopReason === "aborted") notice(data, "Stopped.", "info");
 		if (data.run) recordCall(data, message.usage, now);
 	}
@@ -568,7 +639,7 @@ export function ingestEntry(data: ChatData, entry: EntryRecord, now: number): vo
 			}
 			return;
 		case "pi.assistant":
-			if (message?.role === "assistant") applyAssistantMessage(data, message, now, true);
+			if (message?.role === "assistant") applyAssistantMessage(data, message, now, true, data.retriedEntryIds.delete(entry.id));
 			return;
 		case "pi.tool-result":
 			if (message?.role === "toolResult") ingestToolResult(data, message, now, isAbortedResult(entry));
@@ -665,6 +736,7 @@ function reduceSnapshot(data: ChatData, event: ClientSnapshotEvent, now: number)
 	Object.assign(data, fresh);
 	setWorkflow(data, event.workflow ?? null);
 	setDag(data, event.dag ?? null);
+	if (event.generation?.retry) markLatestRetriedEntry(data, event.entries, event.generation.retry.error);
 	for (const entry of event.entries) ingestEntry(data, entry, now);
 	data.agent = { ...(event.agent.model ? { model: event.agent.model } : {}), ...(event.agent.cwd !== undefined ? { cwd: event.agent.cwd } : {}) };
 	applyUsageLedger(data, event.usage);
@@ -803,12 +875,14 @@ export function reduceEvent(data: ChatData, event: ClientEvent, now: number): vo
 			bump(data);
 			return;
 		case "auto_retry_start":
+			noteRetriedError(data, event.errorMessage);
 			if (data.run) {
 				data.run = { ...data.run, phase: "retry", phaseStartedAt: now, retry: `attempt ${event.attempt}: ${event.errorMessage}` };
 				bump(data);
 			}
 			return;
 		case "auto_retry_end":
+			data.pendingRetriedErrors.clear();
 			setPhase(data, "waiting_response", now);
 			return;
 		case "usage_changed":

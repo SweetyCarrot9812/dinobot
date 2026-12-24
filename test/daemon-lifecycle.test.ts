@@ -35,19 +35,39 @@ test("concurrent and repeated stop share cleanup and result without signals", as
 	await expect(owner.start({name: "late", start() {}, stop() {}})).rejects.toThrow();
 });
 
-test("deadline attempts remaining cleanup without claiming promise cancellation", async () => {
+test("deadline reports only unfinished cleanup and attempts remaining resources", async () => {
 	const owner = new DaemonLifecycle(20);
 	const events: string[] = [];
 	let reject!: (reason: Error) => void;
 	owner.own("bot", () => { events.push("bot"); });
+	owner.own("async cleanup", async () => { await Promise.resolve(); events.push("async cleanup"); });
 	owner.own("hang", () => new Promise<void>((_, fail) => { events.push("hang"); reject = fail; }));
 	const result = await owner.stop();
 	expect(result.timedOut).toBe(true);
-	expect(events).toEqual(["hang", "bot"]);
-	expect(result.errors.some(e => e.message.includes("hang") && e.message.includes("deadline"))).toBe(true);
+	expect(events).toEqual(["hang", "async cleanup", "bot"]);
+	expect(result.errors.map(error => error.message)).toEqual(["stop hang exceeded shutdown deadline; operation may still be running"]);
 	reject(new Error("late rejection is observed"));
 	await new Promise(resolve => setTimeout(resolve, 0));
 	expect(await owner.stop()).toBe(result);
+});
+
+test("cleanup failures after the deadline retain their actual cause", async () => {
+	const owner = new DaemonLifecycle(20);
+	const syncFailure = new Error("release failed");
+	const asyncFailure = new Error("disconnect failed");
+	owner.own("lock", () => { throw syncFailure; });
+	owner.own("plugin", async () => { await Promise.resolve(); throw asyncFailure; });
+	owner.own("hang", () => new Promise<void>(() => {}));
+
+	const result = await owner.stop();
+
+	expect(result.timedOut).toBe(true);
+	expect(result.errors.map(error => error.message)).toEqual([
+		"stop hang exceeded shutdown deadline; operation may still be running",
+		"stop plugin failed",
+		"stop lock failed",
+	]);
+	expect(result.errors.slice(1).map(error => error.cause)).toEqual([asyncFailure, syncFailure]);
 });
 
 test("stop during startup waits for settlement and prevents further starts", async () => {

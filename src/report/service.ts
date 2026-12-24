@@ -425,7 +425,7 @@ export class ReportService {
 			record.notBefore = this.now().toISOString();
 		});
 		await rm(join(this.outbox, `${id}.preview.ndjson`), { force: true });
-		void this.flush();
+		this.flushInBackground();
 	}
 
 	async discard(owner: Owner, id: string): Promise<void> {
@@ -548,11 +548,21 @@ export class ReportService {
 
 	// ---- upload --------------------------------------------------------------------------------
 
+	private flushInBackground(): void {
+		void this.flush().catch(() => {
+			try {
+				void Promise.resolve(this.options.log?.("report: background flush failed")).catch(() => undefined);
+			} catch {
+				// Logging must not make background work fatal.
+			}
+		});
+	}
+
 	start(intervalMs = 10_000): void {
 		if (this.timer) return;
-		this.timer = setInterval(() => void this.flush(), intervalMs);
+		this.timer = setInterval(() => this.flushInBackground(), intervalMs);
 		this.timer.unref?.();
-		void this.flush();
+		this.flushInBackground();
 	}
 
 	async stop(): Promise<void> {
@@ -591,7 +601,7 @@ export class ReportService {
 			try {
 				await this.uploadOne(id);
 			} catch (error) {
-				this.options.log?.(`report ${shortId(id)}: ${error instanceof Error ? error.message : String(error)}`);
+				await this.options.log?.(`report ${shortId(id)}: ${error instanceof Error ? error.message : String(error)}`);
 			}
 		}
 	}

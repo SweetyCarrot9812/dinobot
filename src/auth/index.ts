@@ -9,6 +9,9 @@ import { loginAlibabaTokenPlan } from "./alibaba-token-plan.ts";
 import { type CustomProviderConfig, customLoginProvider, customProvider, loginCustomProvider } from "./custom-providers.ts";
 import { captureBrowserSession } from "./browser-session.ts";
 import { accountInfos } from "./pool.ts";
+import { devinProvider } from "./devin.ts";
+import { registerOpenAIGpt62 } from "./openai-gpt62.ts";
+import { registerOpenAITerra } from "./openai-terra.ts";
 import { withRefusalRetry } from "./refusal.ts";
 import { withRequestBudget } from "./request-budget.ts";
 import { recordServedAccount, type RotationLog, withAccountRotation } from "./rotation.ts";
@@ -22,6 +25,7 @@ export type BotAuth = AuthService & { readonly credentials: AccountStore };
 
 /** oh-my-pi login ids whose credential a differently named pi-ai provider serves. */
 export const LOGIN_MODEL_PROVIDERS: Readonly<Record<string, string>> = {
+	devin: "devin",
 	"kimi-code": "kimi-coding",
 	moonshot: "moonshotai",
 	"xai-oauth": "xai",
@@ -199,6 +203,10 @@ function withLoginRefresh(provider: Provider): Provider {
 				if (!own) throw new Error(`${provider.name} cannot refresh this credential; log in again`);
 				return own.refresh(credential, signal);
 			}
+			// Devin issues a non-refreshable session token. Never return an expired session as refreshed.
+			if (loginId === "devin" && credential.expires <= Date.now()) {
+				throw new Error("Devin session expired. Sign in again with /login devin.");
+			}
 			const { refreshOAuthToken } = await ohMyPi();
 			const refreshed = await refreshOAuthToken(loginId as Parameters<typeof refreshOAuthToken>[0], credential, signal);
 			return { ...credential, ...refreshed, type: "oauth", loginProvider: loginId };
@@ -226,10 +234,16 @@ export function createBotModels(
 ): MutableModels {
 	registerBunOAuthFlows();
 	const models = builtinModels({ credentials: auth.credentials });
+	registerOpenAITerra(models);
+	registerOpenAIGpt62(models);
+	models.setProvider(devinProvider());
 	for (const config of options.customProviders ?? []) {
 		if (models.getProvider(config.id)) throw new Error(`custom provider "${config.id}" collides with a builtin provider`);
 		models.setProvider(customProvider(config));
 	}
 	for (const provider of models.getProviders()) models.setProvider(withRefusalRetry(withRequestBudget(fast.wrapProvider(withModelImageResize(withAnthropicToolErrorText(recordServedAccount(withLoginRefresh(provider))))))));
-	return withAccountRotation(models, auth.credentials, options.log);
+	// Owner decision 2026-12-19 (Telegram): cross-provider fallback removed; SWE quota denial fail-stops.
+	// OpenAI models are currently unusable and substitution silently invalidated review work (track-b 2026-12-18).
+	// stopOnSweQuota keeps a quota denial unanswered inside devin; isSweQuotaDenial still lives in swe-quota-fallback.ts.
+	return withAccountRotation(models, auth.credentials, options.log, { stopOnSweQuota: true });
 }

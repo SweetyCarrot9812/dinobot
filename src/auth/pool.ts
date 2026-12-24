@@ -179,6 +179,13 @@ export function findAccount(pool: CredentialPool, selector: string): PoolAccount
 	return matches.length === 1 ? matches[0] : undefined;
 }
 
+/** Uncertain execution must not be replayed; unknown reset timing alone is not an unknown outcome. */
+export function hasUncertainExecution(errorMessage: string | undefined): boolean {
+	if (!errorMessage) return false;
+	return /\b(?:timed[\s_-]*out|time[\s_-]*out|timeout|abort(?:ed|ing)?|cancel(?:led|ed|lation|ation)?|uncertain(?:ty)?|ambiguous)\b/i.test(errorMessage)
+		|| /\b(?:outcome|result|status|completion|delivery|execution|effects?)\s*(?:is\s+|[:=]\s*)?unknown\b|\bunknown\s+(?:outcome|result|status|completion|delivery|execution|effects?)\b/i.test(errorMessage);
+}
+
 /**
  * Classify a failed request's error text. Only failures tied to the account (not the request or the provider's
  * health) rotate: HTTP 429/rate limits, exhausted usage/quota, and rejected or unrefreshable credentials.

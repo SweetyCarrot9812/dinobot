@@ -6,6 +6,9 @@ export class DaemonLockError extends Error {
 	override readonly name = "DaemonLockError";
 }
 
+/** CLI temporary failure: clients can distinguish their own lock loser from an ordinary failed boot. */
+export const DAEMON_LOCKED_EXIT_CODE = 75;
+
 export type DaemonLock = { readonly path: string; release(): void };
 
 /**

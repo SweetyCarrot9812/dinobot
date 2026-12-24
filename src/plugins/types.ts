@@ -93,6 +93,8 @@ export type PluginToolCall = {
 	 * links to their root. Undefined when the host cannot attribute the call to a channel thread.
 	 */
 	readonly channel?: () => Promise<string | undefined>;
+	/** Host thread binding only, never parsed from message/model text. Private Slack DMs are user-scoped by authenticated admission. */
+	readonly slackPrincipal?: () => Promise<{ appId: string; teamId: string; userId: string; channelId: string } | undefined>;
 	/** The calling conversation's working directory, when the host runs the call in one. */
 	readonly cwd?: string;
 	/**
@@ -186,6 +188,8 @@ export type PluginTool = {
 
 /** What a plugin hands back once loaded; `close` releases anything `load` opened (connections, child processes). */
 export type PluginInstance = {
+	/** Host-only local command service, never exposed as a model tool. */
+	readonly slackPersonal?: import("./slack_personal/control.ts").SlackPersonalControl;
 	readonly tools: readonly PluginTool[];
 	readonly prompt?: string;
 	/** Named entries the plugin offers besides tools (the skills plugin's skills), for listings like `/skills`. */
@@ -233,6 +237,7 @@ export type Plugin<Config extends TSchema = TSchema> = {
 };
 
 export type LoadedPlugin = {
+	readonly slackPersonal?: import("./slack_personal/control.ts").SlackPersonalControl;
 	readonly id: string;
 	readonly prompt?: string;
 	/** Tools with their exposed, plugin-prefixed names. */
@@ -256,13 +261,21 @@ export function definePlugin<Config extends TSchema>(plugin: Plugin<Config>): Pl
 /** A host without installed dependencies, for tests and plugins that declare none. */
 export const NO_DEPENDENCIES: PluginHost = Object.freeze({ resolveDependency: async () => undefined });
 
-/** Validate a plugin's manifest block and instantiate its tools. Returns errors instead of throwing. */
-export async function loadPlugin(plugin: Plugin, rawConfig: unknown, host: PluginHost = NO_DEPENDENCIES): Promise<LoadedPlugin | string[]> {
+/** Validate a plugin block without opening any of its runtime resources. */
+export function pluginConfigProblems(plugin: Plugin, rawConfig: unknown): string[] {
 	const config = rawConfig ?? {};
 	if (!NAME.test(plugin.id)) return [`plugin id "${plugin.id}" must match ${NAME}`];
 	if (!Value.Check(plugin.config, config)) {
 		return [...Value.Errors(plugin.config, config)].map((error) => `plugins.${plugin.id}${error.instancePath}: ${error.message}`);
 	}
+	return [];
+}
+
+/** Validate a plugin's manifest block and instantiate its tools. Returns errors instead of throwing. */
+export async function loadPlugin(plugin: Plugin, rawConfig: unknown, host: PluginHost = NO_DEPENDENCIES): Promise<LoadedPlugin | string[]> {
+	const errors = pluginConfigProblems(plugin, rawConfig);
+	if (errors.length > 0) return errors;
+	const config = rawConfig ?? {};
 	let instance: PluginInstance;
 	try {
 		const declared = new Set((plugin.dependencies ?? []).map((dependency) => dependency.id));
@@ -274,15 +287,20 @@ export async function loadPlugin(plugin: Plugin, rawConfig: unknown, host: Plugi
 	} catch (error) {
 		return [`plugins.${plugin.id}: ${error instanceof Error ? error.message : String(error)}`];
 	}
-	const errors: string[] = [];
 	const tools = instance.tools.map((tool) => {
 		if (!NAME.test(tool.name)) errors.push(`plugins.${plugin.id}: tool name "${tool.name}" must match ${NAME}`);
 		return { ...tool, name: `${plugin.id}_${tool.name}` };
 	});
-	if (errors.length > 0) return errors;
+	if (errors.length > 0) {
+		try { await instance.close?.(); } catch (error) {
+			errors.push(`plugins.${plugin.id}: could not close invalid plugin: ${error instanceof Error ? error.message : String(error)}`);
+		}
+		return errors;
+	}
 	return {
 		id: plugin.id,
 		tools,
+		...(instance.slackPersonal !== undefined ? { slackPersonal: instance.slackPersonal } : {}),
 		...(instance.prompt !== undefined ? { prompt: instance.prompt } : {}),
 		...(instance.catalog !== undefined ? { catalog: instance.catalog } : {}),
 		...(instance.skillPackages !== undefined ? { skillPackages: instance.skillPackages } : {}),

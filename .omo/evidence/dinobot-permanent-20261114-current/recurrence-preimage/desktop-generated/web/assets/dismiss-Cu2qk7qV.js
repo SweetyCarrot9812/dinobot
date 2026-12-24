@@ -1,0 +1,1 @@
+function e(e){return e?.reason===`outside-press`&&!!(e.event?.target)?.closest?.(`[data-slot="dialog"], [data-slot="picker"], [data-slot="toaster"]`)}export{e as t};

@@ -12,7 +12,7 @@ const stdio = Type.Object({
 	env: Type.Optional(strings),
 	cwd: Type.Optional(Type.String()),
 });
-const http = Type.Object({ type: Type.Literal("http"), url: Type.String(), headers: Type.Optional(strings) });
+const http = Type.Object({ type: Type.Literal("http"), url: Type.String(), headers: Type.Optional(strings), optional: Type.Optional(Type.Boolean()) });
 const config = Type.Object({ servers: Type.Record(Type.String({ minLength: 1 }), Type.Union([stdio, http])) });
 
 export type McpServerEntry = Static<typeof stdio> | Static<typeof http>;
@@ -85,11 +85,28 @@ export async function connectMcpServer(
 	name: string,
 	server: Server,
 	naming: (tool: string) => string = (tool) => toolName(name, tool),
+	timeoutMs?: number,
 ): Promise<{ client: Client; tools: PluginTool[] }> {
 	const client = new Client({ name: "dinobot", version: "0.1.0" });
-	await client.connect(transport(name, server));
+	const controller = timeoutMs === undefined ? undefined : new AbortController();
+	let timer: ReturnType<typeof setTimeout> | undefined;
 	try {
-		const { tools: listed } = await client.listTools();
+		const connect = async () => {
+			const options = controller ? { signal: controller.signal } : undefined;
+			await client.connect(transport(name, server), options);
+			return client.listTools(undefined, options);
+		};
+		const attempt = connect();
+		const { tools: listed } = timeoutMs === undefined ? await attempt : await Promise.race([
+			attempt,
+			new Promise<never>((_, reject) => {
+				timer = setTimeout(() => {
+					controller!.abort();
+					void client.close().catch(() => {});
+					reject(new Error("MCP connection timed out"));
+				}, timeoutMs);
+			}),
+		]);
 		const tools = listed.map((tool): PluginTool => ({
 			name: naming(tool.name),
 			description: tool.description ?? tool.name,
@@ -107,6 +124,8 @@ export async function connectMcpServer(
 	} catch (error) {
 		await client.close();
 		throw error;
+	} finally {
+		if (timer !== undefined) clearTimeout(timer);
 	}
 }
 
@@ -119,16 +138,25 @@ export const mcpPlugin = definePlugin({
 		const close = async () => {
 			await Promise.all(clients.map((client) => client.close()));
 		};
-		for (const [name, server] of Object.entries(servers)) {
-			try {
-				const connected = await connectMcpServer(name, server);
-				clients.push(connected.client);
-				tools.push(...connected.tools);
-			} catch (error) {
-				await close();
-				const message = error instanceof Error ? error.message : String(error);
-				throw new Error(message.startsWith(`server "${name}"`) ? message : `server "${name}": ${message}`);
+		const settled = await Promise.allSettled(Object.entries(servers).map(async ([name, server]) =>
+			server.type === "http" && server.optional
+				? await connectMcpServer(name, server, undefined, 2_000)
+				: await connectMcpServer(name, server),
+		));
+		for (const [index, [name, server]] of Object.entries(servers).entries()) {
+			const result = settled[index]!;
+			if (result.status === "fulfilled") {
+				clients.push(result.value.client);
+				tools.push(...result.value.tools);
+				continue;
 			}
+			if (server.type === "http" && server.optional) {
+				console.warn(`mcp: optional server "${safeToolName(name)}" unavailable; its tools will be omitted until Dinobot restarts`);
+				continue;
+			}
+			await Promise.all(settled.flatMap((connected) => (connected.status === "fulfilled" ? [connected.value.client.close()] : [])));
+			const message = result.reason instanceof Error ? result.reason.message : String(result.reason);
+			throw new Error(message.startsWith(`server "${name}"`) ? message : `server "${name}": ${message}`);
 		}
 		return { tools, close };
 	},

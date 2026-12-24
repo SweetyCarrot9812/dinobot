@@ -1,6 +1,6 @@
 import type { AgentEvent, SnapshotEvent } from "@earendil-works/pi-durable";
 import type { RunStatus } from "./dag.ts";
-import type { NodeKind } from "./plan.ts";
+import type { NodeKind, PlanNode } from "./plan.ts";
 import type { WorkflowStatus } from "./verification.ts";
 export type { PlanCheck, PlanRequirement, PlanState, WorkPlan, WorkflowStatus } from "./verification.ts";
 
@@ -76,6 +76,11 @@ export type DagNodeState = "pending" | "ready" | "running" | "waiting" | "succee
 export type DagNodeView = {
 	id: string;
 	kind: NodeKind;
+	/** Plan configuration only, never proof of the provider/model or effort actually used. Omitted/inherit stays unresolved. */
+	route?: string;
+	reasoning?: PlanNode["reasoning"];
+	/** Planned dispatch path, including checks and asks that do not spawn a model. Optional for older servers. */
+	executor?: "subagent" | "check" | "orchestrator";
 	/** First non-empty line of the node description, at most 120 columns; empty when there is none. */
 	title: string;
 	/** `ready` is derived: pending and in the executor frontier (what the next dag_step dispatches). */

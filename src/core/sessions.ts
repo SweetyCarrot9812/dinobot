@@ -35,22 +35,27 @@ export type SessionStatus = {
 export type SessionsSnapshot = { at: number; sessions: SessionStatus[]; claims: Claim[] };
 
 const LAST_TEXT_CHARS = 160;
+const SESSION_STATUS_BATCH = 8;
 
 export async function sessionsSnapshot(harness: Harness, index: SessionIndex, context: Context, now = Date.now()): Promise<SessionsSnapshot> {
 	const threads = Object.entries(await listThreads(harness, context));
 	const claims = await liveClaims(harness, context, now);
 	const latest = index.latest(threads.map(([, id]) => id));
-	const sessions = await Promise.all(threads.map(async ([thread, conversationId]) => {
-		const status = await conversationStatus(harness, conversationId, context);
-		const last = latest.get(conversationId);
-		return {
-			thread,
-			conversationId,
-			...status,
-			...(last ? { lastActivityAt: last.at, lastRole: last.role, lastText: oneLine(last.text) } : {}),
-			claims: claims.filter((claim) => claim.holder === thread),
-		} satisfies SessionStatus;
-	}));
+	const sessions: SessionStatus[] = [];
+	for (let offset = 0; offset < threads.length; offset += SESSION_STATUS_BATCH) {
+		if (offset > 0) await new Promise<void>((resolve) => setImmediate(resolve));
+		sessions.push(...await Promise.all(threads.slice(offset, offset + SESSION_STATUS_BATCH).map(async ([thread, conversationId]) => {
+			const status = await conversationStatus(harness, conversationId, context);
+			const last = latest.get(conversationId);
+			return {
+				thread,
+				conversationId,
+				...status,
+				...(last ? { lastActivityAt: last.at, lastRole: last.role, lastText: oneLine(last.text) } : {}),
+				claims: claims.filter((claim) => claim.holder === thread),
+			} satisfies SessionStatus;
+		})));
+	}
 	// An idle thread that never received a message is an abandoned opening, not a session worth listing.
 	const listed = sessions.filter((session) => session.lastActivityAt !== undefined || session.busy || session.queued > 0 || session.subagents.length > 0);
 	listed.sort((a, b) => Number(b.busy) - Number(a.busy) || (b.lastActivityAt ?? 0) - (a.lastActivityAt ?? 0) || a.thread.localeCompare(b.thread));
@@ -110,6 +115,7 @@ export async function conversationStatus(harness: Harness, conversationId: Conve
 
 /** Quarantine never lapses with the TTL; show its cause where a holder would otherwise look merely busy. */
 function quarantine(claim: Claim): string {
+	if (claim.coordinationEndedAt !== undefined) return ", historical, non-blocking" + (claim.quarantined === undefined ? "" : `, unresolved effect: ${claim.quarantined}`);
 	return claim.quarantined === undefined ? "" : `, quarantined: ${claim.quarantined}`;
 }
 

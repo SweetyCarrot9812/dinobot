@@ -106,6 +106,10 @@ test('restart repairs a partial scan despite higher streamed rows persisted befo
   try {
    await reopened.catchUp(context);
    expect(db.query('SELECT count(*) AS n FROM entries').get()).toEqual({ n: 451 });
+   // The resumed scan may stop at its own durable frontier; the already-streamed newer row is indexed but is
+   // conservatively checkpointed only by the next bounded catch-up pass.
+   expect(db.query('SELECT entry_id FROM search_checkpoint').get()).toEqual({ entry_id: 450 });
+   await reopened.catchUp(context);
    expect(db.query('SELECT entry_id FROM search_checkpoint').get()).toEqual({ entry_id: 451 });
   } finally { reopened.close(); }
  } finally { f.index.close(); await rm(dir, { recursive: true, force: true }); }

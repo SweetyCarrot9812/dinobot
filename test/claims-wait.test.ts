@@ -90,7 +90,7 @@ describe("real claim watcher faults", () => {
   const stringify = JSON.stringify;
   let inject = phase === "initial";
   const serialization = spyOn(JSON, "stringify").mockImplementation(((value: unknown, ...args: unknown[]) => {
-   if (inject && Array.isArray(value) && value.some(claim => claim?.holder === "a")) throw failure;
+   if (inject && Array.isArray(value) && value.some(claim => Array.isArray(claim) && claim[1] === "a")) throw failure;
    return (stringify as (...args: unknown[]) => string)(value, ...args);
   }) as typeof JSON.stringify);
   let observed: unknown;
@@ -147,6 +147,21 @@ describe("real claim watcher faults", () => {
 });
 
 describe("claim watcher lifecycle", () => {
+ test("execution observation timestamps alone never wake their own waiter", async () => {
+  const f = fixture(true);
+  try {
+   if (!f.state.claims[0]) throw Error("fixture owner missing");
+   f.state.claims[0].executionObservedAt = 1;
+   const done = awaitClaim(f.api, request, f.context); await flush();
+   const commits = f.commits;
+   f.state.claims[0].executionObservedAt = 2;
+   await f.publish();
+   expect(f.commits).toBe(commits);
+   release(f.state, "a", undefined, 20); await f.publish();
+   expect(await done).toMatchObject({ status: "granted" });
+   f.assertClean();
+  } finally { f.restore(); }
+ });
  test("release wakes once; unrelated changes do not cause busy rechecks", async () => {
   const f = fixture();
   try {

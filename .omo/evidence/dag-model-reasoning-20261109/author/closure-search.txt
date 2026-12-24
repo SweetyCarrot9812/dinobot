@@ -1,0 +1,71 @@
+src/api/server.ts:425:		const dag = activeDagView(runs);
+src/core/dag-view.ts:3:import type { DagNodeState, DagNodeView, DagView } from "./ui-contract.ts";
+src/core/dag-view.ts:60:export function dagView(run: RunState): DagView {
+src/core/dag-view.ts:79:	const nodes = layout.order.map((id): DagNodeView => {
+src/core/dag-view.ts:114:export function activeDagView(doc: Readonly<{ runs: readonly RunState[]; activeId?: string }> | null | undefined): DagView | null {
+src/core/dag-view.ts:116:	if (active) return dagView(active);
+src/core/dag-view.ts:118:	return uncompiled ? dagView(uncompiled) : null;
+src/core/ui-contract.ts:76:export type DagNodeView = {
+src/core/ui-contract.ts:153:	nodes: DagNodeView[];
+src/tui/app.ts:8:import type { DagNodeView, SubagentProgress } from "../core/ui-contract.ts";
+src/tui/app.ts:1337:			const wordOf = (node: DagNodeView): string => {
+src/tui/panes/dag.ts:2:import type { DagNodeView, DagView, ResearchView, SubagentProgress } from "../../core/ui-contract.ts";
+src/tui/panes/dag.ts:22:const childOf = (node: DagNodeView, live: LiveChildren | undefined): SubagentProgress | undefined =>
+src/tui/panes/dag.ts:31:export function displayState(view: DagView, node: DagNodeView, live?: LiveChildren): DagDisplayState {
+src/tui/panes/dag.ts:66:const rowWord = (state: DagDisplayState, node: DagNodeView): string => (state === "lastseen" ? node.state : WORDS[state]);
+src/tui/panes/dag.ts:68:const kindIcon = (kind: DagNodeView["kind"]): string => {
+src/tui/panes/dag.ts:82:	| { kind: "node"; node: DagNodeView }
+src/tui/panes/dag.ts:83:	| { kind: "wave"; level: number; nodes: DagNodeView[] }
+src/tui/panes/dag.ts:84:	| { kind: "more"; level: number; nodes: DagNodeView[] }
+src/tui/panes/dag.ts:85:	| { kind: "group"; from: number; to: number; nodes: DagNodeView[] }
+src/tui/panes/dag.ts:86:	| { kind: "rest"; nodes: DagNodeView[] };
+src/tui/panes/dag.ts:93:type Wave = { level: number; nodes: DagNodeView[]; active: boolean; done: boolean };
+src/tui/panes/dag.ts:94:type WorkItem = { kind: "wave"; wave: Wave } | { kind: "group"; from: number; to: number; nodes: DagNodeView[] };
+src/tui/panes/dag.ts:97:	const byLevel = new Map<number, DagNodeView[]>();
+src/tui/panes/dag.ts:128:	const nodesOf = (item: WorkItem): DagNodeView[] => (item.kind === "wave" ? item.wave.nodes : item.nodes);
+src/tui/panes/dag.ts:293:function depsText(view: DagView, node: DagNodeView, room: number): { text: string; complete: boolean } {
+src/tui/panes/dag.ts:305:function blockers(view: DagView, node: DagNodeView): string[] {
+src/tui/panes/dag.ts:314:export function dagModelText(node: DagNodeView, compact = false): string {
+src/tui/panes/dag.ts:325:function metaText(view: DagView, node: DagNodeView, state: DagDisplayState, live: DagLive): string {
+src/tui/panes/dag.ts:359:function nodeLine(view: DagView, node: DagNodeView, spine: readonly Segment[], inner: number, live: DagLive, idColumns: number): string {
+src/tui/panes/dag.ts:412:function countParts(view: DagView, nodes: readonly DagNodeView[], live: DagLive): CountPart[] {
+src/tui/panes/dag.ts:424:function summaryLine(view: DagView, spine: readonly Segment[], label: string | undefined, nodes: readonly DagNodeView[], names: boolean, inner: number, live: DagLive): string {
+src/tui/panes/dag.ts:469:function waveStyle(view: DagView, nodes: readonly DagNodeView[], live: DagLive): Style {
+test/dag-certification.test.ts:208:		expect(dagView(rejected).nodes.find((n) => n.id === "v")).toMatchObject({ attempt: 1, maxAttempts: 1 });
+test/dag-certification.test.ts:218:		expect(dagView(exhausted).nodes.find((n) => n.id === "a")).toMatchObject({ attempt: 3, maxAttempts: 3 });
+test/dag-view.test.ts:55:	const pending = dagView(run);
+test/dag-view.test.ts:65:	expect(dagView(run).nodes.find((n) => n.id === "n0")).toMatchObject({ state: "succeeded", route: "provider/model", reasoning: "high" });
+test/dag-view.test.ts:74:			const view = dagView(run);
+test/dag-view.test.ts:87:			const view = dagView(run);
+test/dag-view.test.ts:106:			const view = dagView(run);
+test/dag-view.test.ts:126:			const before = layoutOf(dagView(run));
+test/dag-view.test.ts:130:				const view = dagView(run);
+test/dag-view.test.ts:134:				const mid = dagView(run);
+test/dag-view.test.ts:142:			expect(layoutOf(dagView(run))).toEqual(before);
+test/dag-view.test.ts:161:		const view = dagView(run);
+test/dag-view.test.ts:164:		const wide = dagView(createRun("w", { nodes: [{ id: "k", kind: "verify", covers: ["R"], description: "가".repeat(100) }], edges: [], goal: { requirements: ["R"] } }, 0)).nodes[0]!;
+test/dag-view.test.ts:177:			for (const node of dagView(run).nodes) expect([...node.directParents].sort()).toEqual([...run.compiled!.parents[node.id]!].sort());
+test/dag-view.test.ts:193:		const view = dagView(run);
+test/dag-view.test.ts:203:		const view = dagView(second);
+test/dag-view.test.ts:206:		expect(activeDagView({ runs: [first, second] })?.id).toBe("bad-2");
+test/dag-view.test.ts:207:		expect(activeDagView({ runs: [second, first] })?.id).toBe("bad-2");
+test/dag-view.test.ts:208:		expect(activeDagView({ runs: [] })).toBeNull();
+test/dag-view.test.ts:209:		expect(activeDagView(undefined)).toBeNull();
+test/dag-view.test.ts:210:		expect(activeDagView(null)).toBeNull();
+test/dag-view.test.ts:212:		expect(activeDagView({ runs: [good, first, second], activeId: "good" })?.id).toBe("good");
+test/tui-dag-screen.test.ts:8:import type { ClientEvent, ClientSnapshotEvent, DagNodeView, DagView, ResearchView, SubagentProgress, TodoItem, WorkflowStatus } from "../src/core/ui-contract.ts";
+test/tui-dag-screen.test.ts:30:const node = (partial: Partial<DagNodeView> & { id: string }): DagNodeView => ({
+test/tui-dag-screen.test.ts:35:const dag = (status: DagView["status"] = "running", botState: DagNodeView["state"] = "running"): DagView => ({
+test/tui-dag-screen.test.ts:487:		chat.chat.apply(snapshot(dagView(run)));
+test/tui-dag.test.ts:5:import type { DagNodeState, DagNodeView, DagView, ResearchView, SubagentProgress } from "../src/core/ui-contract.ts";
+test/tui-dag.test.ts:131:const node = (partial: Partial<DagNodeView> & { id: string }): DagNodeView => ({
+test/tui-dag.test.ts:135:const view = (status: RunStatus, nodes: DagNodeView[], partial: Partial<DagView> = {}): DagView => ({
+test/tui-dag.test.ts:199:	const nodes = order.map((i): DagNodeView => {
+test/tui-dag.test.ts:246:const nodesOf = (item: FoldItem): DagNodeView[] => (item.kind === "node" ? [item.node] : item.nodes);
+test/tui-dag.test.ts:247:const tally = (fixture: DagView, nodes: readonly DagNodeView[], current: DagLive): Record<DagDisplayState, number> => {
+test/tui-dag.test.ts:378:	const rows: [DagNodeView, RunStatus, DagLive, string, Style][] = [
+test/tui-dag.test.ts:613:	const wave = (count: number, level: number, state: DagNodeState, from: number): DagNodeView[] =>
+
+STDERR
+
+EXIT 0

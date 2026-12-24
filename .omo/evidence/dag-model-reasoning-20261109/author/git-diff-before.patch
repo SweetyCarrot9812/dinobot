@@ -1,0 +1,15 @@
+diff --git a/src/tui/app.ts b/src/tui/app.ts
+index 90574f4..bf5bb21 100644
+--- a/src/tui/app.ts
++++ b/src/tui/app.ts
+@@ -172,7 +172,7 @@ export function describeApply(outcome: ApplyOutcome, copy: SetupCopy, request: M
+ 		case "rolled_back":
+ 			return { text: text.rolledBack(outcome.reason, outcome.log), level: "error" };
+ 		case "failed":
+-			return { text: text.failed(outcome.reason, outcome.log), level: "error" };
++			return { text: text.failed(outcome.reason, outcome.log, outcome.candidateRetained), level: "error" };
+ 	}
+ }
+ 
+
+STDERR

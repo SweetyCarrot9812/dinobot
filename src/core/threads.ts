@@ -4,11 +4,11 @@ import { AgentDoc, configure, defineDoc, InboxDoc, LiveDoc, ProviderDoc, type Co
 import { LinkDoc } from "./ask.ts";
 import { ClaimsDoc, release } from "./claims.ts";
 import { FastDoc, FastPreference, fastState, type FastState } from "./fast.ts";
-import { hasPendingQueueTransferIn, withConversationAdmission } from "./queue.ts";
-import { reasoningState, type ReasoningState } from "./reasoning.ts";
+import { hasPendingQueueTransfer, hasPendingQueueTransferIn, withConversationAdmission } from "./queue.ts";
+import { childReasoning, reasoningState, type ReasoningState } from "./reasoning.ts";
 
 /** Session-wide index from channel thread keys to durable conversations. */
-const ThreadIndex = defineDoc<{ threads: Record<string, number> }>({
+export const ThreadIndex = defineDoc<{ threads: Record<string, number> }>({
 	kind: "dinobot.threads",
 	version: 1,
 	scope: "session",
@@ -248,6 +248,20 @@ export async function listThreads(harness: Harness, context: Context): Promise<R
 	return { ...(index?.threads ?? {}) } as Record<string, ConversationId>;
 }
 
+// A committed thread-index change replaces the immutable snapshot's threads object.
+const conversationMembership = new WeakMap<Record<string, number>, ReadonlySet<number>>();
+
+export async function hasThreadConversation(harness: Harness, conversationId: ConversationId, context: Context): Promise<boolean> {
+	const threads = (await harness.snapshot(ThreadIndex, context))?.threads;
+	if (threads === undefined) return false;
+	let ids = conversationMembership.get(threads);
+	if (ids === undefined) {
+		ids = new Set(Object.values(threads));
+		conversationMembership.set(threads, ids);
+	}
+	return ids.has(conversationId);
+}
+
 /**
  * The channel (`tui`, `telegram`, ...) of the thread a conversation belongs to. Subagent conversations follow their
  * `LinkDoc.parent` chain to the top-level conversation first. Undefined when the root is bound to no thread key,
@@ -267,6 +281,20 @@ export async function conversationChannel(
 		return colon > 0 ? key.slice(0, colon) : undefined;
 	}
 	return undefined;
+}
+
+/** Fail closed for shared channels, malformed/archived bindings, and unbound subagents.
+ * Slack admission constructs this key only after transport, app, team and sender validation. */
+export async function conversationSlackPrincipal(reader: Pick<DocumentReader, "snapshot">, conversationId: ConversationId, context: Context): Promise<{appId:string;teamId:string;channelId:string;userId:string} | undefined> {
+ const root = await rootConversation(reader, conversationId, context);
+ if (root === undefined) return undefined;
+ const thread = await threadOfConversation(reader, root, context);
+ if (thread?.channel !== "slack") return undefined;
+ let key: unknown; try { key = JSON.parse(thread.threadKey); } catch { return undefined; }
+ if (!Array.isArray(key) || key.length !== 5 || !key.every(v => typeof v === "string")) return undefined;
+ const [appId, teamId, channelId, timestamp, userId] = key as [string,string,string,string,string];
+ if (!/^A[A-Z0-9]+$/.test(appId) || !/^T[A-Z0-9]+$/.test(teamId) || !/^D[A-Z0-9]+$/.test(channelId) || !/^[UW][A-Z0-9]+$/.test(userId) || !/^\d+\.\d+$/.test(timestamp)) return undefined;
+ return {appId,teamId,channelId,userId};
 }
 
 /**
@@ -512,4 +540,49 @@ export async function conversationForThread(
 		index.threads[threadKey] = created;
 		return created;
 	}, context);
+}
+
+export type SetThreadModelResult = { readonly status: "updated" | "not_found" | "moved" | "archived" | "busy" | "invalid_model" | "invalid_effort" | "unauthenticated" | "cancelled" };
+
+/** Thread-local configuration only. Shares ingress/transfer admission; stranded inbox is untouched.
+ * No resolver is called: a wrong key cannot create a thread or rewrite defaults.
+ * Auth and exact effort are checked after waiting and before the single AgentDoc transaction.
+ */
+export async function setThreadModel(
+ harness: Harness, models: Models, key: string, ref: string, thinkingLevel: unknown,
+ context: Context, signal?: AbortSignal,
+): Promise<SetThreadModelResult> {
+ const binding = await threadBinding(harness, key, context);
+ const id = binding.conversationId;
+ if (id === undefined) return { status: "not_found" };
+ return withConversationAdmission(harness, id, async () => {
+  if (signal?.aborted) return { status: "cancelled" };
+  const current = await threadBinding(harness, key, context);
+  if (current.archived) return { status: "archived" };
+  if (current.conversationId !== id) return { status: "moved" };
+  // Read-only observations under the same admission lock avoid materializing empty Live/Transfer docs.
+  const live = await harness.snapshot(LiveDoc, id, context);
+  if (live?.run || live?.generation || live?.tools?.some(t => t.status !== "done")
+   || live?.compactions?.length || await hasPendingQueueTransfer(harness, id, context)) return { status: "busy" };
+  return harness.commit(async tx => {
+   if (signal?.aborted) return { status: "cancelled" as const };
+   const index = await tx.doc(ThreadIndex);
+   if (index.threads[key] !== id) return { status: "moved" as const };
+   // Also reject live tasks even if their presentation has not yet published a tool/run slot.
+   for (const status of ["pending", "running", "waiting", "completing"] as const) {
+    if ((await tx.scanTasks({ conversationId: id, status, background: false }, 1)).items.length) return { status: "busy" as const };
+   }
+   const slash = ref.indexOf("/");
+   const model = slash > 0 && slash < ref.length - 1 ? models.getModel(ref.slice(0, slash), ref.slice(slash + 1)) : undefined;
+   if (!model || `${model.provider}/${model.id}` !== ref) return { status: "invalid_model" as const };
+   const modelRef = { provider: model.provider, modelId: model.id };
+   let level: ModelThinkingLevel;
+   try { level = childReasoning(models, modelRef, thinkingLevel); } catch { return { status: "invalid_effort" as const }; }
+   try { if (await models.getAuth(model) === undefined) return { status: "unauthenticated" as const }; }
+   catch { return { status: "unauthenticated" as const }; }
+   if (signal?.aborted) return { status: "cancelled" as const };
+   await configure(tx, id, { model: modelRef, thinkingLevel: level });
+   return { status: "updated" as const };
+  }, context);
+ });
 }

@@ -4,7 +4,7 @@ import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { DaemonInfo } from "../src/core/daemon-info.ts";
 import { acquireRestartLease, restartLegacy, type LegacyPorts } from "../src/cli/legacy-restart.ts";
-import { runRestart, type RestartDependencies } from "../src/cli/restart.ts";
+import { restartDependencies, runRestart, type RestartDependencies } from "../src/cli/restart.ts";
 
 async function fixture(body: (f: { deps: RestartDependencies; before: DaemonInfo; ports: LegacyPorts; errors: string[]; signals: number[]; spawned: () => number; setInfo: (v: DaemonInfo | undefined) => void; setAlive: (v: string | null) => void }) => Promise<void>) {
 	const root = await mkdtemp(join(import.meta.dir, ".legacy-"));
@@ -17,7 +17,7 @@ async function fixture(body: (f: { deps: RestartDependencies; before: DaemonInfo
 		let count = 0, clock = 0;
 		const signals: number[] = [], errors: string[] = [];
 		const ports: LegacyPorts = { probe: () => ({ identity: "birth-1" }), identity: () => alive, terminate(pid) { signals.push(pid); alive = null; current = undefined; } };
-		const deps: RestartDependencies = { port: 1234, dataDir: root, manifestPath, force: false, now: () => clock, sleep: async ms => { clock += ms; },
+		const deps: RestartDependencies = { ...restartDependencies(1234, root, manifestPath, false), now: () => clock, sleep: async ms => { clock += ms; },
 			fetch: (async (input) => {
 				if (String(input).endsWith("/restart")) return new Response("", { status: 404 });
 				if (!current) throw Object.assign(new Error("connect ECONNREFUSED"), { code: "ECONNREFUSED" });
@@ -157,7 +157,7 @@ for (const mode of ["controller", "cli"]) test.skipIf(process.platform !== "darw
 		const first = await reader.read(); const port = Number(new TextDecoder().decode(first.value).trim()); reader.releaseLock();
 		expect(port).toBeGreaterThan(0);
 		const errors: string[] = [];
-		const deps: RestartDependencies = { port, dataDir, manifestPath, force: false, fetch, sleep: Bun.sleep, now: Date.now, log: () => {}, error: s => errors.push(s), logTail: async () => "fixture", spawn: async () => ({ pid: start(port).pid }), startMs: 3000, comebackMs: 3000 };
+		const deps: RestartDependencies = { ...restartDependencies(port, dataDir, manifestPath, false), fetch, sleep: Bun.sleep, now: Date.now, log: () => {}, error: s => errors.push(s), logTail: async () => "fixture", spawn: async () => ({ pid: start(port).pid }), startMs: 3000, comebackMs: 3000 };
 		if (mode === "controller") {
 			expect(await runRestart(deps), errors.join("\n")).toBe(0);
 			expect(children.length).toBe(2);

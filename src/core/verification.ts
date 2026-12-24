@@ -377,7 +377,15 @@ export class WorkService {
         await this.harness.commit(tx=>assertGoalAdmissionTx(tx,conversationId),context);
     }
 	async status(conversationId: ConversationId, context: Context, sourceId?: string): Promise<WorkflowStatus> {
-		await this.update(conversationId, context, () => undefined);
+		await this.harness.commit(async tx => {
+			const work = await tx.doc(WorkDoc, conversationId);
+			// Opening status for a new conversation initializes these documents, even when empty.
+			await tx.doc(EvidenceDoc, conversationId);
+			await tx.doc(WorkspaceCoordDoc);
+			await syncGoalHeadTx(tx, conversationId, work);
+			const live = await tx.doc(LiveDoc, conversationId);
+			for (const id of live.run?.inputs ?? []) work.sources[String(id)] ??= { kind: "unresolved" };
+		}, context);
 		let state = await this.snapshot(conversationId, context);
 		const work = sourceId && state.sources[sourceId]?.kind === "linked" ? state.works.find(w => w.sourceIds.includes(sourceId)) : state.works.find(w => w.id === state.activeId);
 		if (work?.certificate) {

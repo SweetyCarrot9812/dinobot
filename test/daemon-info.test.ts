@@ -118,6 +118,21 @@ describe("client API daemon routes", () => {
 		method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
 	});
 
+	test("restart preparation may exceed Bun's default 10-second idle timeout", async () => {
+		const { shutdowns } = await start("tui", async () => {
+			await Bun.sleep(21_000);
+			return { ok: true, pid: process.pid + 1 };
+		});
+		const response = await fetch(new URL("/v1/daemon/restart", api!.url), {
+			method: "POST", headers: { "content-type": "application/json" },
+			body: JSON.stringify({ pid: process.pid }), signal: AbortSignal.timeout(27_000),
+		});
+		expect(response.status).toBe(202);
+		expect(await response.json()).toMatchObject({ status: "restarting", successorPid: process.pid + 1 });
+		await Bun.sleep(150);
+		expect(shutdowns).toEqual(["restart requested by update"]);
+	}, 30_000);
+
 	test("without control both routes are 404 and the client reports an older daemon", async () => {
 		const { client } = await start();
 		const info = await fetch(new URL("/v1/daemon", api!.url));
@@ -270,6 +285,10 @@ describe("client API daemon routes", () => {
 		const supervised = await restart({ pid: process.pid });
 		expect(supervised.status).toBe(409);
 		expect(await supervised.json()).toEqual({ status: "refused", error: "supervised", supervisor: { kind: "systemd", unit: "dinobot.service" } });
+		next = { ok: false, error: "cooldown", retryAfterMs: 42_000 };
+		const cooldown = await restart({ pid: process.pid });
+		expect(cooldown.status).toBe(409);
+		expect(await cooldown.json()).toEqual({ status: "refused", error: "cooldown", retryAfterMs: 42_000 });
 		next = { ok: false, error: "successor", detail: "the new daemon exited (code 1) before it was ready; see the daemon log" };
 		const failed = await restart({ pid: process.pid });
 		expect(failed.status).toBe(500);
