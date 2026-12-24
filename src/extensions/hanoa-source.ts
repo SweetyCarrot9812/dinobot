@@ -3,12 +3,14 @@
 // (state.ts asksIn) can render native approval buttons; without details the authority ask was
 // invisible in the TUI and the human had to type the choice line by hand. A `dinobot update`
 // overwrites the installed source tree: re-apply the overlay + this patch after updates.
+import { checkpointEvery256 } from "../core/document-policy.ts";
 import { createHash, randomUUID } from 'node:crypto';
 import type { Context, JsonValue } from '@earendil-works/chord';
 import { BACKGROUND_CONTEXT } from '@earendil-works/chord/context';
 import { defineDocFamily,defineExtension,defineTask,defineTool,type ConversationId,
  type Cursor, type Harness, type Storage, type TaskId, type ToolExecutionApi } from '@earendil-works/pi-durable';
-import { Type, type Models } from '@earendil-works/pi-ai';
+import { type Models } from '@earendil-works/pi-ai';
+import { Type } from 'typebox';
 import { AsksDoc, LinkDoc, askId, expireAsks, HUMAN_DEADLINE_MS } from '../core/ask.ts';
 import { choiceText } from '../core/ask-choice.ts';
 import { AgentsDoc, ProgressDoc, type AgentRef, type SubagentSpawner } from './subagents.ts';
@@ -211,21 +213,21 @@ function prePinFailure(stage:string,code:string):Error {
 }
 type Journal = { epoch?:string; key?:string; driverTaskId?:number; state?:'executing'|'settled'|'closed'|'quarantined';
  pending?:string; readbackBindingDigest?:string; stages:Pinned[]; outcome?:Outcome; validationSettlement?:ValidationSettlement };
-const JournalDoc=defineDocFamily<Journal,null>({kind:'dinobot.hanoa-source',version:1,family:true,scope:'conversation',history:'latest',fork:'initial',initial:()=>({stages:[]})});
+const JournalDoc=defineDocFamily<Journal,null>({checkpointWhen:checkpointEvery256,kind:'dinobot.hanoa-source',version:1,family:true,scope:'conversation',history:'latest',fork:'initial',initial:()=>({stages:[]})});
 // Structural probe over the subagent extension's spawn receipts (kind/version/scope/family
 // mirror dinobot.subagent.receipt v2, task-scoped). defineDocFamily handles are storage keys,
 // so this parallel definition reads exactly the durable rows the spawner writes. Used only
 // to reconstruct the set of owned children when fencing an attempt — never as admission
 // evidence in place of the final attempt-bound settlement.
-const DriverReceiptProbe=defineDocFamily<{ref?:AgentRef},null>({kind:'dinobot.subagent.receipt',version:2,family:true,scope:'task',initial:()=>({})});
+const DriverReceiptProbe=defineDocFamily<{ref?:AgentRef},null>({checkpointWhen:checkpointEvery256,kind:'dinobot.subagent.receipt',version:2,family:true,scope:'task',initial:()=>({})});
 type Admission={scope?:Scope};
-const AdmissionDoc=defineDocFamily<Admission,null>({kind:'dinobot.hanoa-source-admission',version:1,family:true,scope:'conversation',history:'latest',fork:'initial',initial:()=>({})});
+const AdmissionDoc=defineDocFamily<Admission,null>({checkpointWhen:checkpointEvery256,kind:'dinobot.hanoa-source-admission',version:1,family:true,scope:'conversation',history:'latest',fork:'initial',initial:()=>({})});
 const issued=new WeakSet<object>();
 export function isNativeSourceSession(value:unknown):value is SourceNativeSession {
  return typeof value==='object' && value!==null && issued.has(value);
 }
 type ApprovalBinding={requestId:string; submissionId:number; entryId:number};
-const ApprovalDoc=defineDocFamily<{askId?:string; challenge?:string; binding?:ApprovalBinding},null>({kind:'dinobot.hanoa-source-approval',version:1,family:true,scope:'conversation',history:'latest',fork:'initial',initial:()=>({})});
+const ApprovalDoc=defineDocFamily<{askId?:string; challenge?:string; binding?:ApprovalBinding},null>({checkpointWhen:checkpointEvery256,kind:'dinobot.hanoa-source-approval',version:1,family:true,scope:'conversation',history:'latest',fork:'initial',initial:()=>({})});
 function approvalQuestion(s:Scope) {
  return ['Approve Hanoa local Obsidian Source processing?',
   'Source: '+s.sourceId,'Source revision: '+s.sourceRevision,'Source SHA-256: '+s.sourceDigest,
@@ -359,7 +361,7 @@ export function hanoaSourceExtension(options:HanoaSourceOptions,getHarness:()=>H
  const selector=Type.Object({sourceId:Type.String({pattern:'^src_[a-f0-9]{64}$'})},{additionalProperties:false});
  const processSelector=Type.Object({sourceId:Type.String({pattern:'^src_[a-f0-9]{64}$'}),
   retry:Type.Optional(Type.Boolean({description:'Explicitly retry a quarantined CONTENT validation hold with proven settlement. Omit for status polling.'}))},{additionalProperties:false});
- const errorResult=(e:unknown)=>({isError:true,content:[{type:'text' as const,text:e instanceof Error && /^SOURCE_DINOBOT_[A-Z0-9_]+$/.test(e.message) ? e.message : 'SOURCE_DINOBOT_OPERATION_HELD'}]});
+ const errorResult=(e:unknown)=>({isError:true,output:[{type:'text' as const,text:e instanceof Error && /^SOURCE_DINOBOT_[A-Z0-9_]+$/.test(e.message) ? e.message : 'SOURCE_DINOBOT_OPERATION_HELD'}]});
  const readAdmission=async (sourceId:string,session:ConversationId,ctx:Context):Promise<Scope>=>{
   requireSource(/^src_[a-f0-9]{64}$/.test(sourceId),'SOURCE_SELECTOR');
   const found=(await getHarness().snapshot(AdmissionDoc,session,sourceId,ctx))?.scope;
@@ -755,7 +757,7 @@ export function hanoaSourceExtension(options:HanoaSourceOptions,getHarness:()=>H
      ?(committed.reused?'Replayed capture: the identical existing durable admission is reused (same ingress identity).'
       :'Replayed capture: this content was captured before; a fresh durable admission binding this ingress was recorded.')
      :(committed.reused?'Admission unchanged: the identical durable admission already exists.':'Admission recorded durably.');
-    return {content:[{type:'text' as const,text:['SOURCE_CAPTURED','Source: '+finalScope.sourceId,'Source SHA-256: '+finalScope.sourceDigest,
+    return {output:[{type:'text' as const,text:['SOURCE_CAPTURED','Source: '+finalScope.sourceId,'Source SHA-256: '+finalScope.sourceDigest,
      admissionLine+
      ' Next: call hanoa_source_request_approval with this sourceId, obtain the human approval, then call hanoa_source_process.'].join('\n')}]};
    }catch(e){return errorResult(e);}
@@ -787,7 +789,7 @@ export function hanoaSourceExtension(options:HanoaSourceOptions,getHarness:()=>H
      doc.asks.push(record);pin.askId=record.id;pin.challenge=challenge;
      return recordView(record);
     },ctx);
-    return {details:{ask:record},content:[{type:'text' as const,text:'Source approval requested: '+record.id+'\n'+record.question+'\nResolution protocol: after the human approves, resolve this ask EXACTLY ONCE by calling answer({ask_id:"'+record.id+'", answer:"approve", quote:"[ask '+record.id+'] choice: approve"}) — the quote MUST be that exact bare choice line and nothing else, because the strict approval binding re-verifies the human entry byte-exactly. Then call hanoa_source_process. Do NOT refuse: the human choice line IS the native approval input, and answering with it records resolution as human per the ask protocol.'}]};
+    return {details:{ask:record},output:[{type:'text' as const,text:'Source approval requested: '+record.id+'\n'+record.question+'\nResolution protocol: after the human approves, resolve this ask EXACTLY ONCE by calling answer({ask_id:"'+record.id+'", answer:"approve", quote:"[ask '+record.id+'] choice: approve"}) — the quote MUST be that exact bare choice line and nothing else, because the strict approval binding re-verifies the human entry byte-exactly. Then call hanoa_source_process. Do NOT refuse: the human choice line IS the native approval input, and answering with it records resolution as human per the ask protocol.'}]};
    }catch(e){return errorResult(e);}
   },
  }),defineTool({name:'hanoa_source_process',
@@ -848,23 +850,23 @@ export function hanoaSourceExtension(options:HanoaSourceOptions,getHarness:()=>H
     if(decision.kind==='retry-fenced')
      return errorResult(new Error('SOURCE_DINOBOT_RETRY_SETTLEMENT_REQUIRED'));
     if(decision.kind==='started')
-     return {content:[{type:'text' as const,text:['SOURCE_PROCESSING — detached execution started',
+     return {output:[{type:'text' as const,text:['SOURCE_PROCESSING — detached execution started',
       'Operation: '+scope.operationId,
       'The pipeline now runs in a durable background driver task, independent of this tool call and this conversation turn. It survives the turn ending; it does NOT survive a daemon restart (a restart fences the partial attempt safely and the notice will say how to retry).',
       'Do NOT poll in a loop. A completion/failure notice arrives as a follow-up input. You may re-invoke this tool with the same sourceId for a status snapshot when the user asks. Intermediate stage-completion wake lines need no action.'].join('\n')}]};
     if(decision.kind==='progress')
-     return {content:[{type:'text' as const,text:['SOURCE_PROCESSING — still running',
+     return {output:[{type:'text' as const,text:['SOURCE_PROCESSING — still running',
       'Operation: '+scope.operationId,
       'Stages completed: '+decision.completed+'/'+stages.length+(decision.pending?', current stage in flight: '+decision.pending:', no stage currently in flight'),
       'Nothing to do: a completion/failure notice arrives as a follow-up input.'].join('\n')}]};
     if(decision.kind==='outcome')
-     return {content:[{type:'text' as const,text:outcomeText(decision.outcome)+(
+     return {output:[{type:'text' as const,text:outcomeText(decision.outcome)+(
       decision.outcome.status==='SOURCE_PROCESSED'?'':'\n(Attempt already settled. Same-input retry:true requires proven settlement of a quarantined CONTENT validation hold.)')}]};
     if(decision.kind==='quarantined')
-     return {content:[{type:'text' as const,text:['SOURCE_QUARANTINED — the previous attempt was fenced without completion',
+     return {output:[{type:'text' as const,text:['SOURCE_QUARANTINED — the previous attempt was fenced without completion',
       'Operation: '+scope.operationId,
       'No outcome record exists; same-input retry is fenced pending reconciliation.'].join('\n')}]};
-    return {isError:true,content:[{type:'text' as const,text:['SOURCE_DINOBOT_OPERATION_ALREADY_EXISTS',
+    return {isError:true,output:[{type:'text' as const,text:['SOURCE_DINOBOT_OPERATION_ALREADY_EXISTS',
      'Operation: '+scope.operationId+' state: '+decision.state,
      'The journal records a mid-pipeline state with no live driver and no completion — the processing daemon died in a window that cannot be recovered safely (the engine pins the inputId and the stage frames are unrecoverable).',
      'Recovery: paste the source again in a FRESH conversation (a fresh admission is minted there) and process it there. Do not retry in this conversation.'].join('\n')}]};

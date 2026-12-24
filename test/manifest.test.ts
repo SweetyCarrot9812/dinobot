@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { Type } from "@earendil-works/pi-ai";
+import { Type } from "typebox";
 import { channelCatalog } from "../src/channels/index.ts";
 import { type Catalogs, type Manifest, ManifestError, parseManifest, prepareManifest } from "../src/manifest.ts";
 import { definePlugin, loadPlugin } from "../src/plugins/types.ts";
@@ -12,14 +12,6 @@ const jira = definePlugin({
 		tools: [{ name: "search", description: "Search issues", inputSchema: { type: "object" }, execute: async () => [] }],
 	}),
 });
-const broken = definePlugin({
-	id: "broken",
-	config: Type.Object({}),
-	load: async () => {
-		throw new Error("cannot connect");
-	},
-});
-const catalogs: Catalogs = { channels: channelCatalog, plugins: { jira, broken } };
 
 test("preparing a manifest validates plugin config without opening plugins", async () => {
 	let opened = 0;
@@ -41,6 +33,14 @@ test("preparing a manifest validates plugin config without opening plugins", asy
 	expect(opened).toBe(1);
 	expect(closed).toBe(1);
 });
+const broken = definePlugin({
+	id: "broken",
+	config: Type.Object({}),
+	load: async () => {
+		throw new Error("cannot connect");
+	},
+});
+const catalogs: Catalogs = { channels: channelCatalog, plugins: { jira, broken } };
 
 test("research code profiles require explicit bounded trusted-local command authority", async () => {
 	const profile: CommandSpec = {
@@ -86,6 +86,25 @@ test("research readiness profile preserves both stages and rejects editable eval
 		{ ...profile.readiness, canary: { argv: ["canary.ts"], checkIds: ["effects", "effects"] } },
 		{ preflight: profile.readiness!.preflight },
 	]) expect((await problems({ ...manifest(), research: { codeProfiles: { ready: { ...profile, readiness } } } })).length).toBeGreaterThan(0);
+});
+
+test("owner project aliases survive YAML serialization and reject unsafe mappings at boot", async () => {
+	const { resolve } = await import("node:path");
+	const projectAliases = [{ path: resolve("moved"), identity: resolve("historical") }];
+	const raw = { ...manifest(), memory: { projectAliases } };
+	const serialized = Bun.YAML.stringify(raw);
+	expect((await parseManifest(Bun.YAML.parse(serialized), catalogs)).memory.projectAliases).toEqual(projectAliases);
+	for (const descendants of [true, false]) {
+		const aliases = [{ ...projectAliases[0]!, descendants }];
+		const yaml = Bun.YAML.stringify({ ...manifest(), memory: { projectAliases: aliases } });
+		expect((await parseManifest(Bun.YAML.parse(yaml), catalogs)).memory.projectAliases).toEqual(aliases);
+	}
+	for (const aliases of [
+		[{ ...projectAliases[0]!, descendants: "true" }],
+		[{ path: "relative", identity: resolve("historical") }],
+		[{ path: resolve("moved"), identity: resolve("moved") }],
+		[{ ...projectAliases[0], arbitrary: true }],
+	]) expect(await problems({ ...manifest(), memory: { projectAliases: aliases } })).toContainEqual(expect.stringContaining("projectAliases"));
 });
 
 test("workspaceRoot is optional and preserves an explicit execution directory", async () => {

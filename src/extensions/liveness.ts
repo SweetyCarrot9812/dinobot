@@ -1,3 +1,4 @@
+import { checkpointEvery256 } from "../core/document-policy.ts";
 import type { Context } from "@earendil-works/chord";
 import { defineDoc, defineExtension, GenerationTask, type Harness, hook, type HookApi, LiveDoc } from "@earendil-works/pi-durable";
 import { AsksDoc, LinkDoc } from "../core/ask.ts";
@@ -25,7 +26,7 @@ export const LivenessDoc = defineDoc<{
 	run?: string; count: number; progressed: boolean;
 	/** Optional v1 fields: one review per human input, retained across host wakes. */
 	originalRequest?: string; reviewed?: boolean; goalRevision?: number;
-}>({
+}>({ checkpointWhen: checkpointEvery256,
 	kind: "dinobot.liveness", version: 1, scope: "conversation", history: "latest", fork: "initial",
 	initial: () => ({ count: 0, progressed: false }),
 });

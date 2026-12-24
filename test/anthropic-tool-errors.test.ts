@@ -95,8 +95,17 @@ test("the bot's anthropic provider never sends a non-text block inside an error 
 	const result = content[0];
 	expect(result?.type).toBe("tool_result");
 	expect(result?.is_error).toBe(true);
-	const inner = result?.content as { type: string; text?: string }[];
-	expect(inner.every(block => block.type === "text")).toBe(true);
-	expect(inner[0]?.text).toBe("Script failed");
-	expect(content.slice(1) as unknown[]).toEqual([{ type: "image", source: { type: "base64", media_type: "image/png", data: "iVBORw0KGgo=" } }]);
+	const inner = result?.content as string | { type: string; text?: string }[];
+	// pi-ai 1.5 serializes text-only tool results as a plain string (inherently text-only); a block array must be all text.
+	if (typeof inner === "string") {
+		expect(inner).toContain("Script failed");
+	} else {
+		expect(inner.every(block => block.type === "text")).toBe(true);
+		expect(inner[0]?.text).toBe("Script failed");
+	}
+	// The image survives outside the error tool_result, after it.
+	const after = content.slice(1) as { type: string; source?: { type: string; media_type?: string; data?: string } }[];
+	const movedImage = after.find(block => block.type === "image");
+	expect(movedImage?.source).toMatchObject({ type: "base64", media_type: "image/png", data: "iVBORw0KGgo=" });
+	expect(after.every(block => block.type !== "image" || block === movedImage)).toBe(true);
 });

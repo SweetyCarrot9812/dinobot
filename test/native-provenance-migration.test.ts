@@ -1,3 +1,4 @@
+import { checkpointEvery256 } from "../src/core/document-policy.ts";
 import { expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -9,7 +10,7 @@ import { createRegistry, defineDoc, Harness } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { nativeAcquiredTokens, NativeProvenanceDoc } from "../src/core/claim-cleanup.ts";
 
-const LegacyNativeProvenanceDoc = defineDoc<{ calls: any[] }>({ kind: "dinobot.native-provenance", version: 1, scope: "conversation", history: "latest", fork: "initial", initial: () => ({ calls: [] }) });
+const LegacyNativeProvenanceDoc = defineDoc<{ calls: any[] }>({ checkpointWhen: checkpointEvery256, kind: "dinobot.native-provenance", version: 1, scope: "conversation", history: "latest", fork: "initial", initial: () => ({ calls: [] }) });
 
 async function open(file: string) {
 	return Harness.open(await openNodeSqliteStorage(file), { registry: createRegistry(), models: createModels() }, context);

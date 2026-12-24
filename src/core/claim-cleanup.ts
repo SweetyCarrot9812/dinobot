@@ -1,3 +1,4 @@
+import { checkpointEvery256 } from "./document-policy.ts";
 import { defineDoc, type ConversationId, type Cursor, type TaskId, type Tx } from "@earendil-works/pi-durable";
 import { ClaimsDoc, NATIVE_QUARANTINE_REASONS, unfence, type Claim } from "./claims.ts";
 import { refreshClaimActivityTx } from "./claim-activity.ts";
@@ -45,7 +46,7 @@ function migrateNativeCall(value: unknown): NativeCall {
 export function nativeAcquiredTokens(call: NativeCall): NativeTokenSnapshot[] {
  return [...(call.acquiredTokenCount === undefined ? [] : call.tokens.slice(0, call.acquiredTokenCount)), ...(call.acquiredTokens ?? [])];
 }
-export const NativeProvenanceDoc = defineDoc<{ calls: NativeCall[] }>({
+export const NativeProvenanceDoc = defineDoc<{ calls: NativeCall[] }>({ checkpointWhen: checkpointEvery256,
  kind: "dinobot.native-provenance", version: 2, scope: "conversation", history: "latest", fork: "initial", initial: () => ({ calls: [] }),
  migrate: (value, fromVersion) => {
   if (fromVersion !== 1) throw new Error(`Unsupported dinobot.native-provenance version ${fromVersion}`);
@@ -190,7 +191,7 @@ export async function unfenceSettledTx(tx: Tx, candidates: readonly Pick<Claim, 
  }
 }
 /** Acquisition provenance, not a snapshot of whichever lease happens to exist at cleanup time. */
-export const OwnerClaimsDoc=defineDoc<{claims:{claim:Claim; runId:string; nodeId:string; runnerId:string; attempt:number}[]; cleanup?:string}>({kind:"dinobot.owner-claims",version:1,scope:"conversation",history:"latest",fork:"initial",initial:()=>({claims:[]})});
+export const OwnerClaimsDoc=defineDoc<{claims:{claim:Claim; runId:string; nodeId:string; runnerId:string; attempt:number}[]; cleanup?:string}>({ checkpointWhen: checkpointEvery256,kind:"dinobot.owner-claims",version:1,scope:"conversation",history:"latest",fork:"initial",initial:()=>({claims:[]})});
 export async function trackOwnerClaimsTx(tx:Tx,id:ConversationId,claims:readonly Claim[]) {
  const binding=(await tx.doc(WorkDoc,id)).dagParent;
  const provenance=await tx.doc(NativeProvenanceDoc,id);

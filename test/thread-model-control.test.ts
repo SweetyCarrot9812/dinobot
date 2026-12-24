@@ -48,7 +48,8 @@ test("real endpoint: idle stranded steer + write preserve bytes, IDs, settlement
  const records = await Promise.all(ids.map(async id => (await f.harness.submission(id, context))!.status(context)));
  const other = await f.harness.snapshot(AgentDoc, f.other, context);
  const changes: string[] = [];
- const stop = f.harness.subscribeCommits(p => { for (const c of p.changes) changes.push(c.type === "document" ? c.record.kind : c.type); });
+ const commitObservation = f.harness.observeCommits({ advance: (p) => { for (const c of p.changes) changes.push(c.type === "document" ? c.record.kind : c.type); }, end: () => undefined });
+	const stop = () => commitObservation.detach();
  expect((await f.post()).status).toBe(200);
  expect((await f.post()).status).toBe(200);
  stop();
@@ -78,10 +79,10 @@ test("missing/wrong/encoded key never creates a thread", async () => {
 for (const kind of ["run", "tool", "transfer"] as const) test(`refuse live ${kind}, preserve agent/inbox`, async () => {
  const f = await fixture();
  await f.harness.commit(async tx => {
-  if (kind === "run") (await tx.doc(LiveDoc, f.id)).run = { taskId: 999 as TaskId, inputs: [] };
+  if (kind === "run") (await tx.doc(LiveDoc, f.id)).run = { taskId: 999 as TaskId, inputs: [], turns: 0 };
   if (kind === "tool") (await tx.doc(LiveDoc, f.id)).tools = [{ callId: "owned", name: "synthetic", status: "running", taskId: 999 as TaskId }];
   if (kind === "transfer") {
-   const Transfer = defineDoc<{ pending: { requestId: string; items: [] } | null }>({ kind: "dinobot.queue-transfer", version: 1, scope: "conversation", history: "latest", fork: "initial", initial: () => ({ pending: null }) });
+   const Transfer = defineDoc<{ pending: { requestId: string; items: [] } | null }>({ checkpointWhen: () => false, kind: "dinobot.queue-transfer", version: 1, scope: "conversation", history: "latest", fork: "initial", initial: () => ({ pending: null }) });
    (await tx.doc(Transfer, f.id)).pending = { requestId: "owned", items: [] };
   }
  }, context);

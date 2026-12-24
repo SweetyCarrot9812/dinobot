@@ -1,7 +1,8 @@
 import { createHash } from "node:crypto";
 import { afterEach, expect, test } from "bun:test";
 import { BACKGROUND_CONTEXT as context, withAbortSignal } from "@earendil-works/chord/context";
-import { Type, type JsonObject } from "@earendil-works/pi-ai";
+import { type JsonObject } from "@earendil-works/pi-ai";
+import { Type } from "typebox";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
 import { createRegistry, defineExtension, defineTool, Harness, MemoryStorage, type Tx } from "@earendil-works/pi-durable";
@@ -108,7 +109,7 @@ async function fixture(mode: "direct" | "codemode-only" = "direct", withUpstream
 				await expect(retained.assertCurrent()).rejects.toThrow("CAPTURE_PROVENANCE_UNVERIFIED");
 				store.set(key, record);
 			} catch (error) { problem = error instanceof Error ? error.message : String(error); }
-			return { content: [{ type: "text", text: problem || "synthetic ok" }] };
+			return { output: [{ type: "text", text: problem || "synthetic ok" }] };
 		},
 	})] }));
 	harness = await Harness.open(new MemoryStorage(), { registry, models, settings: { retry: { enabled: false } } }, context);

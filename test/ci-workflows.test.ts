@@ -30,15 +30,15 @@ describe("public CI contract", () => {
 		expect(JSON.stringify(ci)).not.toMatch(/secrets\.|npm publish|id-token|self-hosted/);
 	});
 
-	test("stable aggregate requires full tests, audited package and performance", () => {
+	test("stable aggregate requires full tests, audited package, performance and landing", () => {
 		expect(ci.jobs.gate.name).toBe("CI");
 		expect(ci.jobs.gate.if).toBe("always()");
-		expect(ci.jobs.gate.needs).toEqual(["test", "package", "performance"]);
+		expect(ci.jobs.gate.needs).toEqual(["test", "package", "performance", "landing"]);
 		const cmd = ci.jobs.test.steps.map((s: any) => s.run ?? "").join("\n");
 		expect(cmd).toContain("bun run typecheck");
 		expect(cmd).toContain("runSkillSandbox");
 		expect(cmd).toContain("bubblewrap");
-		expect(cmd).toContain("timeout 1200 bun test --path-ignore-patterns '**/tui-perf.test.ts'");
+		expect(cmd).toContain('timeout 1200 bun script/ci/functional-shard.ts "${{ matrix.shard }}"');
 		expect(cmd).toContain('HOME="$sandbox"');
 		expect(cmd).toContain("public-artifact-guard");
 		expect(ci.jobs.performance.steps.some((s: any) => s.run === "bun test test/tui-perf.test.ts" && !s.if && !s["continue-on-error"])).toBe(true);

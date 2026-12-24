@@ -1,3 +1,4 @@
+import { checkpointEvery256 } from "./document-policy.ts";
 import { createHash, randomUUID } from "node:crypto";
 import type { Context } from "@earendil-works/chord";
 import { type ConversationId, defineDoc, type EntryId, type Harness, type ToolExecutionApi, ToolTask, type Tx } from "@earendil-works/pi-durable";
@@ -19,8 +20,7 @@ type Scope = { id: string; keeper: ConversationId; reviewer: Reviewer; run: stri
 type Approval = { entryId: number; submissionId: string; userId: string; at: number };
 type Spend = { id: string; approval: Approval; capture?: CommittedCapture };
 type Record = { scope: Scope; preparedAt?: number; spend?: Spend };
-const ConnectionDoc = defineDoc<{ current?: Record }>({
-	kind: "dinobot.source-private-connection", version: 1, scope: "conversation", history: "latest", fork: "initial", initial: () => ({}),
+const ConnectionDoc = defineDoc<{ current?: Record }>({ checkpointWhen: checkpointEvery256, kind: "dinobot.source-private-connection", version: 1, scope: "conversation", history: "latest", fork: "initial", initial: () => ({}),
 });
 
 export type CaptureBinding = Readonly<{ sourceId: string; sourceRevision: string; sourceDigest: string; nfcSha256: string }>;

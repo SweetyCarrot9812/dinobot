@@ -6,8 +6,8 @@ import { realpath, stat } from "node:fs/promises";
 import { isAbsolute } from "node:path";
 import { AgentDoc, InboxDoc } from "@earendil-works/pi-durable";
 import type { Context } from "@earendil-works/chord";
-import { withAbortSignal } from "@earendil-works/chord/context";
-import { type ConversationId, type DocumentWatch, watchEvents } from "@earendil-works/pi-durable";
+import { type ConversationId, type DocumentWatch } from "@earendil-works/pi-durable";
+import { watchConversation } from "../core/conversation-observer.ts";
 import { type Commands, type PromptAnswer } from "../commands/index.ts";
 import type { SlashCommand, ThreadModelState } from "../commands/types.ts";
 import type { Bot } from "../core/bot.ts";
@@ -118,9 +118,9 @@ export function startClientApi(bot: Bot, port: number, context: Context, command
 					const reply = (result: RestartResult, status: number) => Response.json(result, { status });
 					if (body.pid !== process.pid) return reply({ status: "refused", error: "pid" }, 409);
 					if (stopping || restarting) return reply({ status: "refused", error: "stopping" }, 409);
+					// Claimed before any await: concurrent requests start at most one successor.
 					// Successor preparation has a 60s deadline; keep body reads and other routes bounded normally.
 					server.timeout(request, 75);
-					// Claimed before any await: concurrent requests start at most one successor.
 					restarting = true;
 					let started: Awaited<ReturnType<NonNullable<DaemonControl["startSuccessor"]>>>;
 					try { started = await control.startSuccessor(); } catch (error) {
@@ -131,8 +131,8 @@ export function startClientApi(bot: Bot, port: number, context: Context, command
 						return started.error === "supervised"
 							? reply({ status: "refused", error: "supervised", supervisor: started.supervisor }, 409)
 							: started.error === "cooldown"
-								? reply({ status: "refused", error: "cooldown", retryAfterMs: started.retryAfterMs }, 409)
-								: reply({ status: "failed", error: "successor", detail: started.detail }, 500);
+							? reply({ status: "refused", error: "cooldown", retryAfterMs: started.retryAfterMs }, 409)
+							: reply({ status: "failed", error: "successor", detail: started.detail }, 500);
 					}
 					stopping = true;
 					let busy: string[] = [];
@@ -280,17 +280,9 @@ export function startClientApi(bot: Bot, port: number, context: Context, command
 			},
 			"/v1/threads/:channel/:thread/events": {
 				GET: async (request, server) => {
-					const requestContext = withAbortSignal(request.signal, context);
-					const signal = requestContext.abortSignal;
-					if (!signal) throw new Error("request context is missing its abort signal");
 					server.timeout(request, 0); // long-lived stream: no idle timeout
-					if (signal.aborted) return new Response(null, { status: 499 });
-					const conversation = await bot.conversation(request.params.channel, request.params.thread, requestContext).catch((error: unknown) => {
-						if (signal.aborted) return undefined;
-						throw error;
-					});
-					if (!conversation || signal.aborted) return new Response(null, { status: 499 });
-					return eventStream(bot, conversation.id, requestContext, signal);
+					const conversation = await bot.conversation(request.params.channel, request.params.thread, context);
+					return eventStream(bot, conversation.id, context);
 				},
 			},
 			"/v1/threads/:channel/:thread/model": {
@@ -417,23 +409,15 @@ export function startClientApi(bot: Bot, port: number, context: Context, command
 			},
 			"/v1/conversations/:id/events": {
 				GET: async (request, server) => {
-					const requestContext = withAbortSignal(request.signal, context);
-					const signal = requestContext.abortSignal;
-					if (!signal) throw new Error("request context is missing its abort signal");
 					const parsed = Number(request.params.id);
 					if (!Number.isSafeInteger(parsed) || parsed <= 0 || String(parsed) !== request.params.id) {
 						return Response.json({ error: "conversation id must be a positive integer" }, { status: 400 });
 					}
-					if (signal.aborted) return new Response(null, { status: 499 });
 					const id = parsed as ConversationId;
-					const conversation = await bot.harness.conversation(id, requestContext).catch((error: unknown) => {
-						if (signal.aborted) return undefined;
-						throw error;
-					});
-					if (signal.aborted) return new Response(null, { status: 499 });
+					const conversation = await bot.harness.conversation(id, context);
 					if (conversation === undefined) return Response.json({ error: `conversation ${parsed} not found` }, { status: 404 });
 					server.timeout(request, 0);
-					return eventStream(bot, id, requestContext, signal);
+					return eventStream(bot, id, context);
 				},
 			},
 		},
@@ -441,41 +425,8 @@ export function startClientApi(bot: Bot, port: number, context: Context, command
 	return { url: server.url, stop: () => server.stop(true) };
 }
 
-async function eventStream(bot: Bot, conversationId: ConversationId, context: Context, signal: AbortSignal): Promise<Response> {
-	const acquired: { stop(): Promise<unknown> }[] = [];
-	let stopped = false;
-	const stoppedAcquired: Promise<unknown>[] = [];
-	const stoppedWatches = new WeakSet<object>();
-	let stopStream: (() => void) | undefined;
-	const stopWatch = (watch: { stop(): Promise<unknown> }) => {
-		if (stoppedWatches.has(watch)) return;
-		stoppedWatches.add(watch);
-		stoppedAcquired.push(Promise.resolve().then(() => watch.stop()).catch(() => {}));
-	};
-	const stopAcquired = () => {
-		for (const watch of acquired.splice(0)) stopWatch(watch);
-	};
-	const ABORTED = { aborted: true } as const;
-	const checkActive = () => { if (stopped) throw ABORTED; };
-	const onAbort = () => {
-		stopped = true;
-		signal.removeEventListener("abort", onAbort);
-		stopAcquired();
-		stopStream?.();
-	};
-	const acquire = async <T extends { stop(): Promise<unknown> }>(start: () => Promise<T | undefined>, missing: string): Promise<T> => {
-		checkActive();
-		const watch = await start();
-		if (watch) acquired.push(watch);
-		if (stopped) {
-			stopAcquired();
-			throw ABORTED;
-		}
-		if (!watch) throw new Error(missing);
-		return watch;
-	};
-	signal.addEventListener("abort", onAbort, { once: true });
-	if (signal.aborted) onAbort();
+async function eventStream(bot: Bot, conversationId: ConversationId, context: Context): Promise<Response> {
+	await bot.harness.commit(async (tx) => { await tx.doc(AgentsDoc, conversationId); await tx.doc(RunDoc, conversationId); await tx.doc(ResearchDoc, conversationId); }, context);
 	/** The shown run as committed now; a watch value only advances when its delivery arrives. */
 	const currentDag = async () => {
 		const [runs, researchState] = await Promise.all([
@@ -489,65 +440,53 @@ async function eventStream(bot: Bot, conversationId: ConversationId, context: Co
 		return { id: research.id, revision: research.revision, status: "compiling" as const,
 			replanBudget: 0, requirements: [], levels: 0, nodes: [], updatedAt: 0, research };
 	};
+	// Every watch acquired so far is stopped when a later setup step fails.
+	const acquired: { stop(): Promise<unknown> }[] = [];
 	const setup = await (async () => {
-		checkActive();
-		await bot.harness.commit(async (tx) => { await tx.doc(AgentsDoc, conversationId); await tx.doc(RunDoc, conversationId); await tx.doc(ResearchDoc, conversationId); }, context);
-		checkActive();
-		const agents = await acquire(() => bot.harness.watchDoc(AgentsDoc, conversationId, context), "Subagent linkage watch is missing");
-		const runs = await acquire(() => bot.harness.watchDoc(RunDoc, conversationId, context), "DAG run watch is missing");
-		const research = await acquire(() => bot.harness.watchDoc(ResearchDoc, conversationId, context), "Research mission watch is missing");
+		const agents = await bot.harness.watchDoc(AgentsDoc, conversationId, context);
+		if (!agents) throw new Error("Subagent linkage watch is missing");
+		acquired.push(agents);
+		const runs = await bot.harness.watchDoc(RunDoc, conversationId, context);
+		if (!runs) throw new Error("DAG run watch is missing");
+		acquired.push(runs);
+		const research = await bot.harness.watchDoc(ResearchDoc, conversationId, context);
+		if (!research) throw new Error("Research mission watch is missing");
+		acquired.push(research);
 		const initialWorkflow = await bot.work.status(conversationId, context);
-		checkActive();
-		const workflowWatch = await acquire(() => bot.work.watch(conversationId, context), "Workflow watch is missing");
-		const inbox = await acquire(() => bot.harness.watchDoc(InboxDoc, conversationId, context), "Queued input watch is missing");
-		const events = await acquire(() => watchEvents(bot.harness, conversationId, context), "Event watch is missing");
+		const workflowWatch = await bot.work.watch(conversationId, context);
+		if (!workflowWatch) throw new Error("Workflow watch is missing");
+		acquired.push(workflowWatch);
+		const inbox = await bot.harness.watchDoc(InboxDoc, conversationId, context);
+		if (!inbox) throw new Error("Queued input watch is missing");
+		acquired.push(inbox);
+		const events = await watchConversation(bot.harness, conversationId, context);
+		acquired.push(events);
 		const initialDag = await currentDag();
-		checkActive();
 		return { agents, runs, research, initialWorkflow, workflowWatch, inbox, events, initialDag };
 	})().catch(async (error: unknown) => {
-		stopped = true;
-		signal.removeEventListener("abort", onAbort);
-		stopAcquired();
-		await Promise.allSettled(stoppedAcquired);
-		if (error === ABORTED || signal.aborted) return undefined;
+		await Promise.allSettled(acquired.map((watch) => watch.stop()));
 		return error instanceof Error ? error : new Error(String(error));
 	});
-	if (!setup) return new Response(null, { status: 499 });
 	if (setup instanceof Error) return Response.json({ error: `event stream setup failed: ${setup.message}` }, { status: 503 });
-	if (stopped) {
-		stopAcquired();
-		await Promise.allSettled(stoppedAcquired);
-		return new Response(null, { status: 499 });
-	}
 	const { agents, runs, research, initialWorkflow, workflowWatch, inbox, events, initialDag } = setup;
 	const progressWatches = new Map<string, DocumentWatch<{ subagent?: SubagentProgress; answer?: string }>>();
 	/** Re-sends each watched child's current progress; a replacement snapshot resets the client's subagent map. */
 	const republish = new Map<string, () => void>();
+	let stopped = false;
 	let syncing = Promise.resolve();
 	let workflowSync = Promise.resolve();
 	/** DAG publications and replacement snapshots run in this one chain, so an older view never follows a newer one. */
 	let dagSync = Promise.resolve();
-	let abortBody: (() => void) | undefined;
-	let stopTask: Promise<void> | undefined;
-	const stop = (): Promise<void> => {
-		if (stopTask) return stopTask;
+	const stop = async () => {
+		if (stopped) return;
 		stopped = true;
-		signal.removeEventListener("abort", onAbort);
-		stopAcquired();
-		return stopTask = (async () => {
-			for (const watch of progressWatches.values()) stopWatch(watch);
-			await Promise.allSettled(stoppedAcquired);
-			await Promise.allSettled([syncing, workflowSync, dagSync]);
-			await Promise.allSettled(stoppedAcquired);
-		})();
+		await Promise.allSettled(acquired.map((watch) => Promise.resolve().then(() => watch.stop())));
+		await Promise.allSettled([syncing, workflowSync, dagSync]);
+		await Promise.allSettled([...progressWatches.values()].map((watch) => Promise.resolve().then(() => watch.stop())));
 	};
-	stopStream = () => { abortBody?.(); void stop(); };
 	const encoder = new TextEncoder();
-	try {
 	const body = sseStream({
 		start(controller) {
-			abortBody = () => controller.error(new DOMException("The event stream request was aborted", "AbortError"));
-			if (stopped) { abortBody(); return; }
 			const send = (event: unknown) => { if (!stopped) controller.enqueue(encoder.encode(`data: ${JSON.stringify(event)}\n\n`)); };
 			let lastWorkflow = JSON.stringify(initialWorkflow);
 			let lastDag = JSON.stringify(initialDag);
@@ -588,24 +527,25 @@ async function eventStream(bot: Bot, conversationId: ConversationId, context: Co
 				}).catch((error) => { if (!stopped) controller.error(error); void stop(); });
 				return workflowSync;
 			};
-			const sync = async (refs: typeof agents.value) => {
+			const sync = async (refs: typeof agents.value | undefined) => {
 				for (const ref of refs?.agents ?? []) {
 					const key = String(ref.runnerId);
 					if (stopped || progressWatches.has(key)) continue;
 					const watch = await bot.harness.watchDoc(ProgressDoc, conversationId, key, context);
 					if (!watch) throw new Error(`Subagent ${ref.taskId} progress watch is missing`);
-					if (stopped) { stopWatch(watch); return; }
 					progressWatches.set(key, watch);
-					const publish = (value: typeof watch.value) => {
+					if (stopped) { await watch.stop(); return; }
+					const publish = (value: typeof watch.value | undefined) => {
 						if (!stopped && value?.subagent) send({
 							type: "subagent_progress", subagents: [value.subagent],
 							...(ref.callId === undefined ? {} : { callId: ref.callId }),
 						} satisfies SubagentProgressEvent);
 					};
 					publish(watch.value);
-					if (stopped) return;
+					if (stopped) { await watch.stop(); return; }
 					republish.set(key, () => publish(watch.value));
-					watch.start(async (value) => { publish(value); });
+					watch.start(async (call) => { if (call.kind === "failed") throw call.error; publish(call.retired && call.ops.length === 0 ? undefined : call.value); });
+					void watch.closed.then(end => { if (!stopped && (end.kind === "failed" || end.kind === "listener_error")) { controller.error(end.error); void stop(); } });
 				}
 			};
 			send({ ...events.snapshot, workflow: initialWorkflow, dag: initialDag, queue: initialQueue } satisfies ClientSnapshotEvent);
@@ -632,27 +572,26 @@ async function eventStream(bot: Bot, conversationId: ConversationId, context: Co
 					}
 					await syncWorkflow();
 				});
-				workflowWatch.start(async () => { await syncWorkflow(); });
-				inbox.start(async () => { syncQueue(); });
+				workflowWatch.start(async (call) => { if (call.kind === "failed") throw call.error; await syncWorkflow(); });
+				inbox.start(async (call) => { if (call.kind === "failed") throw call.error; if (call.retired && call.ops.length === 0) { lastQueue = "[]"; send({ type: "queue_status", items: [] }); } else syncQueue(); });
 				syncQueue();
 				if (stopped) return;
-				runs.start(async () => { await syncDag(); });
-				research.start(async () => { await syncDag(); });
+				runs.start(async (call) => { if (call.kind === "failed") throw call.error; await syncDag(); });
+				research.start(async (call) => { if (call.kind === "failed") throw call.error; await syncDag(); });
 				void syncDag();
 				void syncWorkflow();
 				syncing = sync(agents.value);
-				agents.start(async (value) => { await syncing; syncing = sync(value); await syncing; });
+				agents.start(async (call) => { if (call.kind === "failed") throw call.error; await syncing; syncing = sync(call.retired && call.ops.length === 0 ? undefined : call.value); await syncing; });
+				for (const watch of [agents, runs, research, workflowWatch, inbox]) void watch.closed.then(end => {
+					if (!stopped && (end.kind === "failed" || end.kind === "listener_error")) { controller.error(end.error); void stop(); }
+				});
 				void syncing.catch((error) => { controller.error(error); void stop(); });
-				void events.closed.then(() => { if (!stopped) controller.close(); void stop(); }).catch((error) => { if (!stopped) controller.error(error); void stop(); });
+				void events.closed.then((end) => { if (!stopped) { if (end.kind === "failed" || end.kind === "listener_error") controller.error(end.error); else controller.close(); } void stop(); }).catch((error) => { if (!stopped) controller.error(error); void stop(); });
 			}).catch((error) => { controller.error(error); void stop(); });
 		},
 		cancel: stop,
-	}, { reconnectOnOverflow: true });
+	});
 	return new Response(body, { headers: { "content-type": "text/event-stream", "cache-control": "no-cache" } });
-	} catch (error) {
-		await stop();
-		throw error;
-	}
 }
 
 function commandStream(
@@ -695,18 +634,18 @@ function commandStream(
 const SESSIONS_DEBOUNCE_MS = 250;
 const SESSIONS_REFRESH_MS = 30_000;
 
-/** Share one commit watch and one refresh pass per API. A new listener always gets a fresh read. */
+/** Recompute on commits, at most every SESSIONS_DEBOUNCE_MS, and on a slow timer so lapsed claims drop out; send only changes. */
 function createSessionsStream(bot: Bot, context: Context): () => Response {
 	const encoder = new TextEncoder();
 	const listeners = new Map<SseController, string>();
 	let timer: ReturnType<typeof setTimeout> | undefined;
 	let refresh: ReturnType<typeof setInterval> | undefined;
-	let unsubscribe = () => {};
+	let detachObservation = () => {};
 	let running = false;
 	let again = false;
 	const remove = (listener: SseController) => {
 		if (!listeners.delete(listener) || listeners.size !== 0) return;
-		unsubscribe();
+		detachObservation();
 		clearTimeout(timer);
 		timer = undefined;
 		clearInterval(refresh);
@@ -733,7 +672,9 @@ function createSessionsStream(bot: Bot, context: Context): () => Response {
 					let frame: Uint8Array | undefined;
 					for (const listener of targets) {
 						if (!listeners.has(listener) || listeners.get(listener) === key) continue;
-						frame ??= encoder.encode(`data: ${JSON.stringify({ type: "sessions", ...snapshot })}\n\n`);
+						frame ??= encoder.encode(`data: ${JSON.stringify({ type: "sessions", ...snapshot })}
+
+`);
 						// Enqueue can synchronously detach a slow reader on overflow.
 						listeners.set(listener, key);
 						try { listener.enqueue(frame); }
@@ -754,12 +695,23 @@ function createSessionsStream(bot: Bot, context: Context): () => Response {
 				listener = controller;
 				listeners.set(listener, "");
 				if (listeners.size === 1) {
-					unsubscribe = bot.harness.subscribeCommits(() => {
-						if (timer === undefined) timer = setTimeout(() => {
-							timer = undefined;
-							void compute();
-						}, SESSIONS_DEBOUNCE_MS);
+					const observation = bot.harness.observeCommits({
+						advance: () => {
+							if (timer === undefined) timer = setTimeout(() => {
+								timer = undefined;
+								void compute();
+							}, SESSIONS_DEBOUNCE_MS);
+						},
+						end: (end) => {
+							for (const target of listeners.keys()) {
+								if ("error" in end) target.error(end.error);
+								else target.close();
+							}
+							listeners.clear();
+							detachObservation();
+						},
 					});
+					detachObservation = () => observation.detach();
 					// Expired claims must disappear even when there are no new commits.
 					refresh = setInterval(() => { void compute(); }, SESSIONS_REFRESH_MS);
 				}

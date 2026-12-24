@@ -4,8 +4,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { gunzipSync } from "node:zlib";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import { Type, type Context, type StreamOptions } from "@earendil-works/pi-ai";
-import { MemoryStorage, watchEvents } from "@earendil-works/pi-durable";
+import { type Context, type StreamOptions } from "@earendil-works/pi-ai";
+import { Type } from "typebox";
+import { MemoryStorage } from "@earendil-works/pi-durable";
+import { watchConversation } from "../src/core/conversation-observer.ts";
 import { normalizeContext } from "@earendil-works/pi-ai/utils/transcript";
 import { isRetryableAssistantError } from "@earendil-works/pi-ai/utils/retry";
 import { create, fromBinary, toBinary } from "@oh-my-pi/pi-catalog/discovery/protobuf";
@@ -183,6 +185,16 @@ test("a response ending before completion metadata becomes a retryable error", a
 	expect(result.content.some(block => block.type === "toolCall")).toBe(false);
 });
 
+test("the backend catch-all invalid_argument is retryable, a genuine validation error is not", () => {
+	// Production evidence: identical requests in the same conversation succeed minutes before and after
+	// this exact rejection, so it is a transient server-side incident despite the validation-flavoured
+	// code. The generation retry in pi-durable only engages when pi-ai classifies the error retryable.
+	const transient = { role: "assistant" as const, stopReason: "error" as const, errorMessage: "Devin stream error invalid_argument: There is an issue with this request, please try a different model." };
+	expect(isRetryableAssistantError(transient as never)).toBe(true);
+	const genuine = { role: "assistant" as const, stopReason: "error" as const, errorMessage: "Devin stream error invalid_argument: messages.12.content.0 type is invalid" };
+	expect(isRetryableAssistantError(genuine as never)).toBe(false);
+});
+
 test("a complete-looking call without completion metadata is not executable", async () => {
 	const fixture = wire([{ deltaToolCalls: [create(ChatToolCallSchema, { id: "call-1", name: "write", argumentsJson: '{"path":"a","content":"b"}' })] }], { completionUsage: false });
 	const stream = devinProvider().streamSimple(SWE_2_1, normalizeContext(context), { apiKey: "fixture", fetch: fixture.fetcher });
@@ -275,7 +287,8 @@ test("a durable live partial exposes growing Devin tool arguments before the res
 	const fixture = wire([
 		{ deltaToolCalls: [create(ChatToolCallSchema, { id: "call-1", name: "ask", argumentsJson: opening })] },
 		{ deltaToolCalls: [create(ChatToolCallSchema, { id: "call-1", name: "ask", argumentsJson: growing })] },
-	], { completionUsage: false, frameDelayMs: 150 });
+		{ deltaThinking: "" },
+	], { completionUsage: false, frameDelayMs: 800 });
 	const fetchSpy = spyOn(globalThis, "fetch").mockImplementation(fixture.fetcher);
 	const snapshots: { question: unknown; partialJson: unknown; ops: string }[] = [];
 	const seenGrowing = Promise.withResolvers<void>();
@@ -283,16 +296,16 @@ test("a durable live partial exposes growing Devin tool arguments before the res
 	const tuiState = new ChatState();
 	let growingTuiBlock: { kind: string; name: string; status: string; args: unknown } | undefined;
 	let bot: Awaited<ReturnType<typeof openBot>> | undefined;
-	let eventStream: Awaited<ReturnType<typeof watchEvents>> | undefined;
+	let eventStream: Awaited<ReturnType<typeof watchConversation>> | undefined;
 	let unsubscribe = () => {};
 	try {
 		bot = await openBot({
 			storage: new MemoryStorage(), models, defaultModel: { provider: "devin", modelId: "swe-2-1" }, toolMode: "direct", plugins: [],
-			settings: { retry: { enabled: false } },
+			settings: { retry: { enabled: false }, progress: { partialIntervalMs: 50, persistWithinMs: 100 } },
 		}, BACKGROUND_CONTEXT);
-		unsubscribe = bot.harness.subscribeCommits((publication) => {
+		const commitObservation = bot.harness.observeCommits({ advance: (publication) => {
 			for (const change of publication.changes) {
-				if (change.type !== "document" || change.value === null) continue;
+				if (change.type !== "document" || change.kind !== "change" || change.value === null) continue;
 				const generation = (change.value as { generation?: { message?: { content?: unknown } } }).generation;
 				const content = generation?.message?.content;
 				if (!Array.isArray(content)) continue;
@@ -303,9 +316,10 @@ test("a durable live partial exposes growing Devin tool arguments before the res
 				snapshots.push(snapshot);
 				if (snapshot.question === "범위를" && snapshot.partialJson === growing) seenGrowing.resolve();
 			}
-		});
+		}, end: () => undefined });
+		unsubscribe = () => commitObservation.detach();
 		const parent = await bot.conversation("test", "live-tool-partial", BACKGROUND_CONTEXT);
-		eventStream = await watchEvents(bot.harness, parent.id, BACKGROUND_CONTEXT);
+		eventStream = await watchConversation(bot.harness, parent.id, BACKGROUND_CONTEXT);
 		tuiState.apply(eventStream.snapshot, Date.now());
 		eventStream.start(async events => {
 			for (const event of events) tuiState.apply(event, Date.now());
@@ -320,7 +334,7 @@ test("a durable live partial exposes growing Devin tool arguments before the res
 		try {
 			await Promise.race([
 				Promise.all([seenGrowing.promise, seenTuiGrowing.promise]),
-				new Promise<void>((_resolve, reject) => { timeout = setTimeout(() => reject(new Error("timed out waiting for the durable growing tool partial")), 3_000); }),
+				new Promise<void>((_resolve, reject) => { timeout = setTimeout(() => reject(new Error("timed out waiting for the durable growing tool partial")), 5_000); }),
 			]);
 		} finally { if (timeout !== undefined) clearTimeout(timeout); }
 		await parent.abort(BACKGROUND_CONTEXT);

@@ -221,7 +221,7 @@ describe("dag executor through the harness", () => {
 		const effective = await parent.agent(context);
 		const read = effective.tools.find((tool): tool is ToolRegistration => tool.name === "read" && "execute" in tool)!;
 		expect(read).toBeDefined();
-		const restrictedApi: SpawnApi = { ...api, agent: async () => ({ ...effective, tools: effective.tools.filter((tool) => tool.name === "codemode") }) };
+		const restrictedApi: SpawnApi = { ...api, agent: async () => ({ ...effective, tools: effective.tools.filter((tool) => tool.name === "codemode"), callable: effective.callable.filter((tool) => tool.name === "codemode") }) };
 		const profile = { role: "reviewer" as const, tools: ["read"], instructions: "Read only." };
 		const selected = { ...input, mission: { missionId: "m", attemptId: "catalog-read" }, hostProfile: profile };
 		await expect(holder.current!.spawn(selected, restrictedApi, context)).rejects.toThrow("tools unavailable: read");

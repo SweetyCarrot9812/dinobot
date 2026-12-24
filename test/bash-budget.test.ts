@@ -15,7 +15,7 @@ async function harness(budget: BashBudget = BASH_BUDGET) {
 	const cwd = await mkdtemp(join(tmpdir(), "dinobot-bash-budget-"));
 	dirs.push(cwd);
 	const output: string[] = [];
-	const api = { env: new NodeExecutionEnv({ cwd }), output: (text: string) => output.push(text), diagnostic: () => {} } as unknown as ToolExecutionApi;
+	const api = { env: new NodeExecutionEnv({ cwd }), output: (text: string) => output.push(text), diagnostic: () => {}, retainedOutput: () => ({ text: output.join(""), truncated: false }) } as unknown as ToolExecutionApi;
 	const bash = wrapBashWithBudget(createBashTool() as ToolRegistration, budget);
 	return { cwd, output, run: (args: Record<string, unknown>) => bash.execute(args as never, api, context), bash };
 }

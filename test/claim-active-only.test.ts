@@ -164,7 +164,7 @@ test("claim activity uses inverse owner lineage for historical tasks and preserv
 			{ type: "conversation", value: { id: first, owner: { conversationId: second, taskId: secondTask } } },
 			{ type: "conversation", value: { id: second, owner: { conversationId: first, taskId: firstTask } } },
 		);
-		await storage.commit(writes, context);
+		await storage.commit([writes], () => undefined, context);
 
 		const source = [...activeOwners, first, 999_999_999].map((owner, index): Claim => ({
 			key: "repo:history", holder: "conversation:" + owner, token: index + 1, acquiredAt: 0, expiresAt: 1, intent: "fixture",
