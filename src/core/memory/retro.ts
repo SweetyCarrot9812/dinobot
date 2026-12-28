@@ -493,7 +493,32 @@ export function createMemoryRetro(options: RetroOptions) {
 	 * entries and the Harness record are read outside the commit, which applies them only if no other scan moved
 	 * `scannedTo` meanwhile.
 	 */
+	/**
+	 * Checks read entries and commit document revisions; running many at once (a startup with hundreds of
+	 * threads) starves the event loop until even /healthz cannot answer. At most this many run concurrently.
+	 */
+	const scanSlots = { running: 0, waiting: [] as (() => void)[], limit: 2 };
+
 	async function check(conversationId: ConversationId, reason: Reason, context: Context): Promise<void> {
+		if (scanSlots.running >= scanSlots.limit) await new Promise<void>((resolve) => scanSlots.waiting.push(resolve));
+		scanSlots.running++;
+		try {
+			// A check queued behind others can start after the bot began closing; its reads would only fail on the
+			// closed harness. Skipping is safe: checks are idempotent and re-run on the next start.
+			if (closed) return;
+			// Yield once before the check's own work: at the slot limit checks chain as one uninterrupted microtask
+			// train, whose synchronous SQLite reads never let a pending timer (a healthz response) run.
+			await new Promise<void>((resolve) => setImmediate(resolve));
+			if (closed) return;
+			await checkConversation(conversationId, reason, context);
+		} finally {
+			scanSlots.running--;
+			const next = scanSlots.waiting.shift();
+			if (next !== undefined) next();
+		}
+	}
+
+	async function checkConversation(conversationId: ConversationId, reason: Reason, context: Context): Promise<void> {
 		const harness = options.getHarness();
 		if (!await hasThreadConversation(harness, conversationId, context)) return;
 		const conversation = await harness.conversation(conversationId, context);
@@ -582,6 +607,7 @@ export function createMemoryRetro(options: RetroOptions) {
 			const ids = [...new Set(Object.values(await listThreads(harness, context)))];
 			if (reason === "start") {
 				// Queue every startup check before later finished inputs can pass it on the same thread.
+				// Execution concurrency is bounded by the scan-slot cap in check, not by serialization here.
 				await Promise.all(ids.map((id) => schedule(id, reason, context)));
 				return;
 			}

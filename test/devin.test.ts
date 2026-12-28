@@ -195,6 +195,92 @@ test("the backend catch-all invalid_argument is retryable, a genuine validation 
 	expect(isRetryableAssistantError(genuine as never)).toBe(false);
 });
 
+test("a transient catch-all invalid_argument before output is retried in-stream and never surfaces", async () => {
+	const realSetTimeout = globalThis.setTimeout;
+	const timeoutSpy = spyOn(globalThis, "setTimeout").mockImplementation(((fn: (...args: unknown[]) => void, ms?: number, ...args: unknown[]) => realSetTimeout(fn as TimerHandler, 0, ...args)) as typeof setTimeout);
+	const trailer = JSON.stringify({ error: { code: "invalid_argument", message: "There is an issue with this request, please try a different model." } });
+	let chatCalls = 0;
+	const completionUsage = create(ModelUsageStatsSchema, { inputTokens: 5n, outputTokens: 2n, cacheReadTokens: 1n, cacheWriteTokens: 0n });
+	const fetcher = (async (input: string | URL | Request, init?: RequestInit) => {
+		const url = String(input);
+		if (url.endsWith("/GetUserJwt")) {
+			return new Response(toBinary(GetUserJwtResponseSchema, create(GetUserJwtResponseSchema, { userJwt: "fixture-jwt" })));
+		}
+		chatCalls++;
+		if (chatCalls === 1) {
+			// First attempt: server ends the stream with the transient catch-all trailer.
+			const frames = [frame(new TextEncoder().encode(trailer), 2)];
+			return new Response(Buffer.concat(frames), { headers: { "content-type": "application/connect+proto" } });
+		}
+		// Retried attempt: healthy worker answers normally.
+		const frames = [
+			frame(toBinary(GetChatMessageResponseSchema, create(GetChatMessageResponseSchema, { deltaText: "recovered" }))),
+			frame(toBinary(GetChatMessageResponseSchema, create(GetChatMessageResponseSchema, { usage: completionUsage }))),
+			frame(new TextEncoder().encode("{}"), 2),
+		];
+		return new Response(Buffer.concat(frames), { headers: { "content-type": "application/connect+proto" } });
+	}) as unknown as typeof fetch;
+	try {
+		const stream = devinProvider().streamSimple(SWE_2_1, normalizeContext(context), { apiKey: "fixture", fetch: fetcher });
+		const events = [];
+		for await (const event of stream) events.push(event.type);
+		const result = await stream.result();
+		expect(chatCalls).toBe(2);
+		expect(result.stopReason).not.toBe("error");
+		expect(result.errorMessage ?? "").not.toContain("try a different model");
+		expect(events).not.toContain("error");
+		expect(events).toContain("done");
+	} finally {
+		timeoutSpy.mockRestore();
+	}
+});
+
+test("a catch-all invalid_argument after visible output passes through without retrying", async () => {
+	const trailer = JSON.stringify({ error: { code: "invalid_argument", message: "There is an issue with this request, please try a different model." } });
+	let chatCalls = 0;
+	const fetcher = (async (input: string | URL | Request, init?: RequestInit) => {
+		const url = String(input);
+		if (url.endsWith("/GetUserJwt")) {
+			return new Response(toBinary(GetUserJwtResponseSchema, create(GetUserJwtResponseSchema, { userJwt: "fixture-jwt" })));
+		}
+		chatCalls++;
+		const frames = [
+			frame(toBinary(GetChatMessageResponseSchema, create(GetChatMessageResponseSchema, { deltaText: "partial" }))),
+			frame(new TextEncoder().encode(trailer), 2),
+		];
+		return new Response(Buffer.concat(frames), { headers: { "content-type": "application/connect+proto" } });
+	}) as unknown as typeof fetch;
+	const stream = devinProvider().streamSimple(SWE_2_1, normalizeContext(context), { apiKey: "fixture", fetch: fetcher });
+	const events = [];
+	for await (const event of stream) events.push(event.type);
+	const result = await stream.result();
+	expect(chatCalls).toBe(1);
+	expect(result.stopReason).toBe("error");
+	expect(result.errorMessage).toContain("try a different model");
+	expect(events).toContain("error");
+});
+
+test("a genuine validation invalid_argument is never retried", async () => {
+	const trailer = JSON.stringify({ error: { code: "invalid_argument", message: "messages.12.content.0 type is invalid" } });
+	let chatCalls = 0;
+	const fetcher = (async (input: string | URL | Request) => {
+		const url = String(input);
+		if (url.endsWith("/GetUserJwt")) {
+			return new Response(toBinary(GetUserJwtResponseSchema, create(GetUserJwtResponseSchema, { userJwt: "fixture-jwt" })));
+		}
+		chatCalls++;
+		const frames = [frame(new TextEncoder().encode(trailer), 2)];
+		return new Response(Buffer.concat(frames), { headers: { "content-type": "application/connect+proto" } });
+	}) as unknown as typeof fetch;
+	const stream = devinProvider().streamSimple(SWE_2_1, normalizeContext(context), { apiKey: "fixture", fetch: fetcher });
+	const events = [];
+	for await (const event of stream) events.push(event.type);
+	const result = await stream.result();
+	expect(chatCalls).toBe(1);
+	expect(result.stopReason).toBe("error");
+	expect(result.errorMessage).toContain("type is invalid");
+});
+
 test("a complete-looking call without completion metadata is not executable", async () => {
 	const fixture = wire([{ deltaToolCalls: [create(ChatToolCallSchema, { id: "call-1", name: "write", argumentsJson: '{"path":"a","content":"b"}' })] }], { completionUsage: false });
 	const stream = devinProvider().streamSimple(SWE_2_1, normalizeContext(context), { apiKey: "fixture", fetch: fixture.fetcher });

@@ -412,10 +412,41 @@ export function createMemoryCurator(options: CuratorOptions) {
 	});
 
 	/**
+	 * Scans read every new entry and commit document revisions; running many at once (a startup with hundreds of
+	 * threads, or many finished inputs together) starves the event loop until even /healthz cannot answer. At most
+	 * this many scans run concurrently; the rest queue behind them.
+	 */
+	const scanSlots = { running: 0, waiting: [] as (() => void)[], limit: 2 };
+	async function withScanSlot<T>(run: () => Promise<T>): Promise<T | undefined> {
+		if (scanSlots.running >= scanSlots.limit) await new Promise<void>((resolve) => scanSlots.waiting.push(resolve));
+		scanSlots.running++;
+		try {
+			// A scan queued behind others can start after the bot began closing; its reads would only fail on the
+			// closed harness. Skipping is safe: scans are idempotent and re-claimed on the next start.
+			if (closed) return undefined;
+			// Yield once before the scan's own work: a scan ends by resolving a promise, so scans chaining
+			// continuously at the slot limit would otherwise run as one uninterrupted microtask train — synchronous
+			// SQLite reads then never let a pending timer (a healthz response) run. check-poll callbacks like
+			// setImmediate run before the promise jobs continue.
+			await new Promise<void>((resolve) => setImmediate(resolve));
+			if (closed) return undefined;
+			return await run();
+		} finally {
+			scanSlots.running--;
+			const next = scanSlots.waiting.shift();
+			if (next !== undefined) next();
+		}
+	}
+
+	/**
 	 * Count new user turns of one thread conversation and claim a window when one is due. Idempotent. New entries are read
 	 * page by page outside any commit; the commit applies them only if no other scan moved `scannedTo` meanwhile.
 	 */
 	async function noteExchange(conversationId: ConversationId, context: Context): Promise<void> {
+		await withScanSlot(() => scanExchange(conversationId, context));
+	}
+
+	async function scanExchange(conversationId: ConversationId, context: Context): Promise<void> {
 		const harness = options.getHarness();
 		if (!Object.values(await listThreads(harness, context)).includes(conversationId)) return;
 		const conversation = await harness.conversation(conversationId, context);
@@ -478,6 +509,9 @@ export function createMemoryCurator(options: CuratorOptions) {
 		}, context);
 	}
 
+	/** The serialized startup scan, tracked so settled() waits for the first adoption pass too. */
+	let bootScan: Promise<void> = Promise.resolve();
+
 	function schedule(conversationId: ConversationId, context: Context): Promise<void> {
 		if (closed) return Promise.resolve();
 		const previous = chains.get(conversationId) ?? Promise.resolve();
@@ -510,9 +544,17 @@ export function createMemoryCurator(options: CuratorOptions) {
 				}
 			}, end() { closed = true; } });
 			harness.subscribeClose(() => { closed = true; observation.detach(); });
-			for (const conversationId of new Set(Object.values(await listThreads(harness, context)))) void schedule(conversationId, context);
+			// Startup scan of every thread: all chains are registered synchronously (so a finished input can never
+			// pass them); execution concurrency is bounded by the scan-slot cap in noteExchange instead of
+			// serialization, so scans still overlap without a startup burst large enough to starve /healthz.
+			bootScan = Promise.resolve();
+			for (const conversationId of new Set(Object.values(await listThreads(harness, context)))) {
+				bootScan = bootScan.then(() => void schedule(conversationId, context));
+			}
+			void bootScan;
 		},
 		async settled(): Promise<void> {
+			await bootScan;
 			while (chains.size > 0) await Promise.all([...chains.values()]);
 		},
 		stop(): void {

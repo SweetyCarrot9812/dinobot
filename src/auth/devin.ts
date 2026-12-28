@@ -128,6 +128,43 @@ function shouldParseStreamingArguments(length: number, lastParsedLength: number)
 	return lastParsedLength === 0 || length - lastParsedLength >= Math.max(STREAMING_PARSE_MIN_GROWTH, length >> STREAMING_PARSE_GROWTH_SHIFT);
 }
 
+/**
+ * Devin's agent backend answers transient server-side incidents (an unhealthy upstream worker dying
+ * ~33 s into the request) with a catch-all invalid_argument whose text ends in this advice. Production
+ * evidence: identical requests in the same conversation succeed minutes before and after this exact
+ * rejection, so it is transient despite its validation-flavoured code. Genuine validation errors
+ * (e.g. `messages.12.content.0 type is invalid`) carry a field path instead and never match.
+ */
+const TRANSIENT_CATCHALL_PATTERN = /there is an issue with this request, please try a different model/i;
+
+export function isTransientCatchallError(errorMessage: string | undefined): boolean {
+	return errorMessage !== undefined && TRANSIENT_CATCHALL_PATTERN.test(errorMessage);
+}
+
+/**
+ * In-stream retries for the transient catch-all. Attempt windows are built for the observed failure
+ * shape: the rejection lands ~33 s into the request and the incident lasts minutes, so the short
+ * exponential backoff of the harness-level generation retry (base 2 s) gives up inside the window.
+ * These delays keep each generation within one bounded in-stream retry loop; once output has started
+ * the error passes through untouched so partial content is never hidden or replayed.
+ */
+const TRANSIENT_CATCHALL_RETRY_DELAYS_MS: readonly number[] = [45_000, 90_000];
+
+function transientCatchallSleep(ms: number, signal: AbortSignal | undefined): Promise<boolean> {
+	if (signal?.aborted) return Promise.resolve(false);
+	return new Promise((resolve) => {
+		const timer = setTimeout(() => {
+			signal?.removeEventListener("abort", onAbort);
+			resolve(true);
+		}, ms);
+		const onAbort = () => {
+			clearTimeout(timer);
+			resolve(false);
+		};
+		signal?.addEventListener("abort", onAbort, { once: true });
+	});
+}
+
 function stream(model: Model<string>, context: TranscriptContext, options?: StreamOptions): AssistantMessageEventStream {
 	const output = new AssistantMessageEventStream();
 	const pump = async () => {
@@ -141,7 +178,7 @@ function stream(model: Model<string>, context: TranscriptContext, options?: Stre
 			]);
 			options?.signal?.throwIfAborted();
 			const nativeModel = buildModel({ ...model, api: "devin-agent", compat: { supportsParallelToolCalls: true } } as ModelSpec<"devin-agent">);
-			const inner = streamDevin(nativeModel, devinContext(context), {
+			const devinOptions = {
 				// Prefix up front: prevent the native SDK from retrying a rejected session as a paid bare API key.
 				apiKey: options.apiKey.startsWith("devin-session-token$") ? options.apiKey : "devin-session-token$" + options.apiKey,
 				chatModelUid,
@@ -151,11 +188,16 @@ function stream(model: Model<string>, context: TranscriptContext, options?: Stre
 				...(options.maxTokens !== undefined ? { maxTokens: options.maxTokens } : {}),
 				...(options.temperature !== undefined ? { temperature: options.temperature } : {}),
 				...(options.sessionId ? { sessionId: options.sessionId } : {}),
-			});
-			let incomplete: { message: AssistantMessage; invalid: { call: ToolCall; parseError: string } | undefined } | undefined;
-			const streamingArguments = new Map<number, string>();
-			const streamingArgumentParseLengths = new Map<number, number>();
-			for await (const event of inner) {
+			};
+			for (let retryIndex = 0; retryIndex <= TRANSIENT_CATCHALL_RETRY_DELAYS_MS.length; retryIndex++) {
+				options?.signal?.throwIfAborted();
+				const inner = streamDevin(nativeModel, devinContext(context), devinOptions);
+				let incomplete: { message: AssistantMessage; invalid: { call: ToolCall; parseError: string } | undefined } | undefined;
+				const streamingArguments = new Map<number, string>();
+				const streamingArgumentParseLengths = new Map<number, number>();
+				let sawOutput = false;
+				let transient = false;
+				for await (const event of inner) {
 				// The public text/thinking/tool event vocabulary is shared; omp-only metadata remains optional.
 				const normalized = event as unknown as AssistantMessageEvent;
 				let forwarded = normalized;
@@ -187,21 +229,41 @@ function stream(model: Model<string>, context: TranscriptContext, options?: Stre
 					streamingArguments.delete(normalized.contentIndex);
 					streamingArgumentParseLengths.delete(normalized.contentIndex);
 				}
-				if (forwarded.type === "toolcall_end" && missingCompletionUsage(forwarded.partial)) continue;
-				if (forwarded.type === "done" && missingCompletionUsage(forwarded.message)) {
-					incomplete = { message: forwarded.message, invalid: invalidDoneToolCall(forwarded.message) };
+					if (forwarded.type === "toolcall_end" && missingCompletionUsage(forwarded.partial)) continue;
+					if (forwarded.type === "done" && missingCompletionUsage(forwarded.message)) {
+						incomplete = { message: forwarded.message, invalid: invalidDoneToolCall(forwarded.message) };
+						continue;
+					}
+					// The catch-all passes through unchanged once visible output already streamed: retrying then
+					// would replay provider effects with the user none the wiser, and suppressing it would hide the failure.
+					if (forwarded.type === "error" && isTransientCatchallError(forwarded.error.errorMessage) && !sawOutput && retryIndex < TRANSIENT_CATCHALL_RETRY_DELAYS_MS.length) {
+						transient = true;
+						break;
+					}
+					// Content-bearing deltas and tool-call events are user-visible (or effect-bearing) output: a retry
+					// is only safe while none of those has streamed yet. Mere block opens (start events) carry no bytes,
+					// so they do not count. A toolcall start/delta without its end still counts.
+					if (forwarded.type === "text_delta" || forwarded.type === "thinking_delta" || forwarded.type === "toolcall_start" || forwarded.type === "toolcall_delta" || forwarded.type === "toolcall_end") sawOutput = true;
+					output.push(forwarded.type === "error" ? { ...forwarded, error: withLoginHint(forwarded.error) } : forwarded);
+				}
+				if (transient) {
+					// Discard the failed attempt's result promise; the server already ended it with the error event.
+					void inner.result().catch(() => undefined);
+					const retryDelayMs = TRANSIENT_CATCHALL_RETRY_DELAYS_MS[retryIndex] ?? 0;
+					const jitteredDelayMs = Math.max(1_000, Math.round(retryDelayMs * (0.8 + Math.random() * 0.4)));
+					if (!(await transientCatchallSleep(jitteredDelayMs, options?.signal))) throw new Error("Request aborted");
 					continue;
 				}
-				output.push(forwarded.type === "error" ? { ...forwarded, error: withLoginHint(forwarded.error) } : forwarded);
-			}
-			if (incomplete !== undefined) {
-				const failureMessage = incompleteResponseFailure(incomplete.message, incomplete.invalid);
-				const message = options?.signal?.aborted ? { ...failureMessage, stopReason: "aborted" as const, errorMessage: "Request aborted" } : failureMessage;
-				output.push({ type: "error", reason: message.stopReason === "aborted" ? "aborted" : "error", error: message });
-				output.end(message);
+				if (incomplete !== undefined) {
+					const failureMessage = incompleteResponseFailure(incomplete.message, incomplete.invalid);
+					const message = options?.signal?.aborted ? { ...failureMessage, stopReason: "aborted" as const, errorMessage: "Request aborted" } : failureMessage;
+					output.push({ type: "error", reason: message.stopReason === "aborted" ? "aborted" : "error", error: message });
+					output.end(message);
+					return;
+				}
+				output.end(withLoginHint(await inner.result() as unknown as AssistantMessage));
 				return;
 			}
-			output.end(withLoginHint(await inner.result() as unknown as AssistantMessage));
 		} catch (error) {
 			const message = withLoginHint(failure(model, options?.signal?.aborted ?? false, error));
 			output.push({ type: "error", reason: message.stopReason as "error" | "aborted", error: message });

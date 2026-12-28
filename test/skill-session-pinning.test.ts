@@ -1,4 +1,5 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect } from "bun:test";
+import { sqliteTest } from "./fixtures/sqlite-test.ts";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -16,6 +17,7 @@ import {
 	type DeploymentManifest, type PublishSkillManifest,
 } from "../src/core/skills/manifests.ts";
 
+const test = (name: string, body: () => Promise<void>) => sqliteTest(import.meta.path, name, async () => body());
 const cleanup: (() => Promise<void>)[] = [];
 afterEach(async () => { for (const close of cleanup.splice(0).reverse()) await close(); });
 const pkg: SkillPackage = { name: "example", description: "Example", body: "old", source: "bundled:example", files: { "ref.txt": "old ref" } };
@@ -42,8 +44,8 @@ async function open(path: string, pinning = true, trackDisabled = false) {
 	return { harness, store: new SkillStore(harness), close };
 }
 async function setup(packages: SkillPackage[] = [pkg], pinning = true) {
-	const dir = await mkdtemp(join(tmpdir(), "skill-pins-"));
-	cleanup.push(() => rm(dir, { recursive: true, force: true }));
+	const dir = process.env.DINOBOT_SQLITE_DIR ?? await mkdtemp(join(tmpdir(), "skill-pins-"));
+	if (!process.env.DINOBOT_SQLITE_DIR) cleanup.push(() => rm(dir, { recursive: true, force: true }));
 	const path = join(dir, "pins.sqlite");
 	const runtime = await open(path, pinning);
 	await runtime.store.initialize(packages, context);
@@ -199,11 +201,36 @@ test("explicit version mismatch and unknown name never resolve latest", async ()
 	await expect(harness.commit(tx => resolvePinnedSkill(tx, old.id, "absent"), context)).rejects.toThrow("absent");
 });
 
+test("startup validates shared skill packages once per manifest without losing conversation pins", async () => {
+	const { harness, store, publication } = await setup();
+	const old = [await create(harness), await create(harness)];
+	const update = await next(harness, store);
+	const published = await harness.commit(tx => publishSkillManifest(tx, update), context);
+	const fresh = [await create(harness), await create(harness)];
+	let manifestReads = 0;
+	const legacy = await harness.commit(tx => classifyLegacySkillConversations(new Proxy(tx, {
+		get(target, key) {
+			if (key === "doc") return (...args: unknown[]) => {
+				if (args[0] === SkillManifestDoc) manifestReads++;
+				return Reflect.apply(target.doc, target, args);
+			};
+			const value = Reflect.get(target, key);
+			return typeof value === "function" ? value.bind(target) : value;
+		},
+	})), context);
+	expect(legacy).toBe(0);
+	expect(manifestReads).toBe(2);
+	for (const conversation of old) expect((await harness.commit(tx => readSkillPin(tx, conversation.id), context)).manifestHash).toBe(publication.manifestHash);
+	for (const conversation of fresh) expect((await harness.commit(tx => readSkillPin(tx, conversation.id), context)).manifestHash).toBe(published.manifestHash);
+});
+
 for (const corruption of ["manifest", "package", "pin", "root", "receipt", "receipt-result"] as const) {
 	test(`corrupt ${corruption} fails explicitly without latest fallback`, async () => {
 		// Given
 		const { harness, publication } = await setup();
 		const conversation = await create(harness);
+		await create(harness);
+		await harness.commit(classifyLegacySkillConversations, context);
 		await harness.commit(async tx => {
 			switch (corruption) {
 				case "manifest": {
@@ -232,6 +259,7 @@ for (const corruption of ["manifest", "package", "pin", "root", "receipt", "rece
 		}, context);
 		// When / Then
 		await expect(harness.commit(tx => resolvePinnedSkill(tx, conversation.id, "example"), context)).rejects.toBeInstanceOf(SkillManifestError);
+		if (corruption !== "pin") await expect(harness.commit(classifyLegacySkillConversations, context)).rejects.toBeInstanceOf(SkillManifestError);
 		if (corruption === "manifest" || corruption === "package" || corruption === "receipt" || corruption === "receipt-result") {
 			await expect(create(harness)).rejects.toBeInstanceOf(SkillManifestError);
 		}
@@ -330,8 +358,8 @@ test("classified resumable legacy conversations do not block the shared activati
 
 test("missing default rejects creation and unclassified bootstrap rejects publication", async () => {
 	// Given
-	const dir = await mkdtemp(join(tmpdir(), "skill-pins-empty-"));
-	cleanup.push(() => rm(dir, { recursive: true, force: true }));
+	const dir = process.env.DINOBOT_SQLITE_DIR ?? await mkdtemp(join(tmpdir(), "skill-pins-empty-"));
+	if (!process.env.DINOBOT_SQLITE_DIR) cleanup.push(() => rm(dir, { recursive: true, force: true }));
 	const { harness } = await open(join(dir, "pins.sqlite"));
 	const empty: DeploymentManifest = { catalog: [], versions: {}, dependencies: {}, routingRevision: "routing-1" };
 	// When / Then
@@ -343,8 +371,8 @@ test("missing default rejects creation and unclassified bootstrap rejects public
 
 test("first retained-head snapshot permits new pins despite legacy without activating packages", async () => {
 	// Given: a pre-pinning SQLite database with retained heads, no default, and a resumable legacy conversation.
-	const dir = await mkdtemp(join(tmpdir(), "skill-pins-legacy-bootstrap-"));
-	cleanup.push(() => rm(dir, { recursive: true, force: true }));
+	const dir = process.env.DINOBOT_SQLITE_DIR ?? await mkdtemp(join(tmpdir(), "skill-pins-legacy-bootstrap-"));
+	if (!process.env.DINOBOT_SQLITE_DIR) cleanup.push(() => rm(dir, { recursive: true, force: true }));
 	const path = join(dir, "pins.sqlite");
 	const first = await open(path, false);
 	await first.store.initialize([pkg], context);

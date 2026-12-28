@@ -172,6 +172,7 @@ export async function assertSkillPublicationAllowed(tx: Tx): Promise<void> {
  * Closed legacy records remain classified and stop counting as resumable.
  */
 export async function classifyLegacySkillConversations(tx: Tx): Promise<number> {
+	const manifests = new Map<string, DeploymentManifest>();
 	let cursor: Cursor | undefined;
 	let count = 0;
 	do {
@@ -184,7 +185,7 @@ export async function classifyLegacySkillConversations(tx: Tx): Promise<number> 
 				count++;
 				retention.legacyRegistered = true;
 			}
-			if (pin && !retention.closed) await readSkillPin(tx, record.id);
+			if (pin && !retention.closed) await checkedPin(tx, record.id, manifests);
 		}
 		cursor = page.next;
 	} while (cursor);
@@ -267,7 +268,7 @@ async function publishManifest(tx: Tx, input: PublishSkillManifest, bootstrap: b
 	receipt.resultHash = publicationHash(publication);
 	return { ...publication };
 }
-async function checkedPin(tx: Tx, id: ConversationId): Promise<{ pin: SessionSkillPin; manifest: DeploymentManifest }> {
+async function checkedPin(tx: Tx, id: ConversationId, manifests?: Map<string, DeploymentManifest>): Promise<{ pin: SessionSkillPin; manifest: DeploymentManifest }> {
 	const { pin } = await tx.doc(SkillPinDoc, id);
 	if (!pin) fail("integrity", "Conversation has no skill pin");
 	const root = await tx.doc(SkillRetentionDoc, id);
@@ -275,7 +276,12 @@ async function checkedPin(tx: Tx, id: ConversationId): Promise<{ pin: SessionSki
 	if (root.manifestHash !== pin.manifestHash) fail("integrity", "Conversation retention root mismatch");
 	const receipt = await tx.doc(SkillPublicationDoc, pin.publicationId, null);
 	if (!Number.isSafeInteger(pin.generation) || pin.generation < 1 || !receipt.publication || !receipt.fingerprint || receipt.resultHash !== publicationHash(receipt.publication) || receipt.publication.requestId !== pin.publicationId || receipt.publication.manifestHash !== pin.manifestHash || receipt.publication.generation !== pin.generation) fail("integrity", "Conversation publication mismatch");
-	return { pin: { ...pin }, manifest: await checkedManifest(tx, pin.manifestHash) };
+	let manifest = manifests?.get(pin.manifestHash);
+	if (!manifest) {
+		manifest = await checkedManifest(tx, pin.manifestHash);
+		manifests?.set(pin.manifestHash, manifest);
+	}
+	return { pin: { ...pin }, manifest };
 }
 export async function readSkillPin(tx: Tx, id: ConversationId): Promise<SessionSkillPin> {
 	return (await checkedPin(tx, id)).pin;

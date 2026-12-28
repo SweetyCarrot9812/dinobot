@@ -14,7 +14,9 @@ import { acquireDaemonLock, type DaemonLock, DaemonLockError } from "./daemon-lo
  */
 export const HANDOFF_ENV = "DINOBOT_RESTART_HANDOFF";
 export const HANDOFF_READY_MS = 60_000;
-export const HANDOFF_LOCK_MS = 60_000;
+// A large WAL is truncated while the old daemon closes; minutes, not seconds. A successor that gives up
+// after 60 s leaves the installation down although the restart itself was fine.
+export const HANDOFF_LOCK_MS = 5 * 60_000;
 
 /** Minimum spacing before the next accepted restart once a restarted daemon is ready. Persisted across
  * the handoff so the successor enforces it too: a retrying or broken caller cannot flap the daemon

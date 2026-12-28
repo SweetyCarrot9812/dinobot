@@ -736,11 +736,16 @@ export class WorkService {
 		abort: async (task, runtime, context) => { await this.failAttempt(runtime.conversationId, String(task.id), "cancelled", context); await runtime.commit(() => ({ status: "terminal", outcome: { status: "completed", result: String(task.id) } }), context); },
 	});
 	private async failAttempt(conversationId: ConversationId, id: string, error: string, context: Context): Promise<void> {
+		await this.failAttempts(conversationId, [{ id, error }], context);
+	}
+	private async failAttempts(conversationId: ConversationId, attempts: readonly { id: string; error: string }[], context: Context): Promise<void> {
 		await this.update(conversationId, context, (state, evidence, leases) => {
-			const e = evidence.find(e => e.id === id); const lease = leases.find(l => l.id === id); const w = state.works.find(w => w.id === (e?.workId ?? lease?.workId));
-			if (e && ["admitted", "running"].includes(e.status)) { e.status = lease?.phase === "effect-may-have-started" || lease?.phase === "blocked-unknown" ? "unknown" : error === "cancelled" ? "cancelled" : "failed"; e.error = error; if (w) w.noProgress[e.signature] = (w.noProgress[e.signature] ?? 0) + 1; }
-			if (lease) { if (["effect-may-have-started", "blocked-unknown"].includes(lease.phase)) lease.phase = "blocked-unknown"; else leases.splice(leases.indexOf(lease), 1); }
-			if (w) { w.state = "blocked"; w.blockers = [e?.status === "unknown" ? "unknown_effect_requires_operator_quiescence" : error]; delete w.certificate; }
+			for (const { id, error } of attempts) {
+				const e = evidence.find(e => e.id === id); const lease = leases.find(l => l.id === id); const w = state.works.find(w => w.id === (e?.workId ?? lease?.workId));
+				if (e && ["admitted", "running"].includes(e.status)) { e.status = lease?.phase === "effect-may-have-started" || lease?.phase === "blocked-unknown" ? "unknown" : error === "cancelled" ? "cancelled" : "failed"; e.error = error; if (w) w.noProgress[e.signature] = (w.noProgress[e.signature] ?? 0) + 1; }
+				if (lease) { if (["effect-may-have-started", "blocked-unknown"].includes(lease.phase)) lease.phase = "blocked-unknown"; else leases.splice(leases.indexOf(lease), 1); }
+				if (w) { w.state = "blocked"; w.blockers = [e?.status === "unknown" ? "unknown_effect_requires_operator_quiescence" : error]; delete w.certificate; }
+			}
 		});
 	}
 	private async performCheck(conversationId: ConversationId, workId: string, checkId: string, id: string, env: ToolExecutionApi["env"], context: Context): Promise<void> {
@@ -851,12 +856,22 @@ export class WorkService {
 	/** Call before Harness.resume: terminal tasks are not evidence of post-crash OS quiescence. */
 	async recover(context: Context): Promise<void> {
 		const leases = (await this.harness.snapshot(WorkspaceCoordDoc, context))?.leases ?? [];
+		const conversations = new Map<ConversationId, { id: string; error: string }[]>();
 		for (const lease of leases) {
 			const conversationId = durableId<ConversationId>(lease.conversationId);
-			if (["effect-may-have-started", "blocked-unknown"].includes(lease.phase)) await this.failAttempt(conversationId, lease.id, "crash_unknown", context);
-			else if (lease.reason === "finish") await this.failAttempt(conversationId, lease.id, "interrupted_before_effect", context);
-			else { const task = await this.harness.getTask(durableId<TaskId>(lease.taskId), context); if (!task || task.state.status === "terminal") await this.failAttempt(conversationId, lease.id, "interrupted_before_effect", context); }
+			let error: string;
+			if (["effect-may-have-started", "blocked-unknown"].includes(lease.phase)) error = "crash_unknown";
+			else if (lease.reason === "finish") error = "interrupted_before_effect";
+			else {
+				const task = await this.harness.getTask(durableId<TaskId>(lease.taskId), context);
+				if (task && task.state.status !== "terminal") continue;
+				error = "interrupted_before_effect";
+			}
+			const attempts = conversations.get(conversationId) ?? [];
+			attempts.push({ id: lease.id, error });
+			conversations.set(conversationId, attempts);
 		}
+		for (const [conversationId, attempts] of conversations) await this.failAttempts(conversationId, attempts, context);
 	}
 }
 export function createWorkService(options: WorkServiceOptions): WorkService { return new WorkService(options); }
