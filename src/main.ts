@@ -172,7 +172,7 @@ export function sourceStageBindingDirectives(stage:string, input:Record<string,u
 		?{fidelity:canonicalCoveragePartition(input.sourceNfcText as string,selection as {start:number;end:number},occurrences,false,true),
 			everything:canonicalCoveragePartition(input.sourceNfcText as string,selection as {start:number;end:number},occurrences,true)}:undefined;
 	const binding:string[]=[];
-		if(input.routePurpose!=='language-source-intake')binding.push('Do NOT emit atom.languageSenses on any atom in this output: the senses for vocabulary/phrase atoms are generated post-intake in bounded locale-group chunks and merged into the staged atoms — inline detailed17 authoring exceeds the output capacity of this stage for multi-atom sources (split-generation repair 2026-12-29). Emit the complete atom skeleton: every inventoried definition/expression atom with exact occurrences, functionalUnit, relations, coverage, review and sentenceTrack, no senses anywhere. This is a hard machine contract for this route: an atom carrying languageSenses in this output is discarded as contract noise exactly like a truncated body.');
+		if(input.routePurpose!=='language-source-intake')binding.push('Do NOT emit atom.languageSenses on any atom in this output: the senses for vocabulary/phrase atoms are generated post-intake in bounded locale-group chunks and merged into the staged atoms — inline detailed17 authoring exceeds the output capacity of this stage for multi-atom sources (split-generation repair 2026-12-29). Emit the complete atom skeleton: every inventoried definition/expression atom with exact occurrences, functionalUnit, relations, coverage, review and sentenceTrack, no senses anywhere. This is a hard machine contract for this route: an atom carrying languageSenses in this output is rejected by the pre-pin machine validation and returned as revision feedback.');
 	if(stage.startsWith('FUNCTIONAL:')){
 		// Complete candidate-row digests (repair 9, live evidence run 14 of
 		// src_4e7211151f53a749a1dbbdeb985f524bb3651ed2b1dd54019e01d128b0215726: the
@@ -928,7 +928,7 @@ async function serve({ config, load }: PreparedManifest) {
 		if (api && !detectSupervisor()) {
 			startDaemonWatchdog({
 				parentPid: process.pid,
-				healthzUrl: `${api.url.replace(/\/$/, "")}/healthz`,
+				healthzUrl: new URL("healthz", api.url).href,
 				argv: successorArgv(process.execPath, Bun.main, process.argv, positionals[0]),
 				cwd: bootCwd,
 				env: {},
