@@ -65,7 +65,7 @@ export function watchdogScript(): string {
 		"for(;;){",
 		"  await sleep(cfg.pollMs);",
 		"  let intent=false;",
-		"  try{fs.accessSync(cfg.shutdownIntentPath);intent=true;}catch{}",
+		"  try{const im=JSON.parse(fs.readFileSync(cfg.shutdownIntentPath,'utf8'));intent=!!im&&im.pid===cfg.parentPid;}catch{}",
 		"  if(intent) process.exit(0);",
 		"  if(Date.now()-restartStamp()<cfg.restartGraceMs){fails=0;continue;}",
 		"  const parentAlive=alive(cfg.parentPid);",
@@ -77,7 +77,7 @@ export function watchdogScript(): string {
 		"  const prior=(readJson(statePath)||[]).filter((t)=>now-t<cfg.windowMs);",
 		"  if(prior.length>=cfg.maxRespawns) continue;",
 		"  await sleep(cfg.respawnDelayMs);",
-		"  try{fs.accessSync(cfg.shutdownIntentPath);process.exit(0);}catch{}",
+		"  try{const vm=JSON.parse(fs.readFileSync(cfg.shutdownIntentPath,'utf8'));if(vm&&vm.pid===cfg.parentPid)process.exit(0);}catch{}",
 		"  if(await health()) continue;",
 		"  prior.push(now);writeJson(statePath,prior);",
 		"  try{",
@@ -174,9 +174,12 @@ export function startDaemonWatchdog(
 	}
 }
 
-export async function writeShutdownIntent(dataDir: string, write: (path: string, content: string) => Promise<unknown> = (p, c) => writeFile(p, c, { mode: 0o600 })): Promise<void> {
+export async function writeShutdownIntent(dataDir: string, write: (path: string, content: string) => Promise<unknown> = (p, c) => writeFile(p, c, { mode: 0o600 }), pid: number = process.pid): Promise<void> {
 	try {
 		mkdirSync(watchdogDir(dataDir), { recursive: true });
-		await write(shutdownIntentPath(dataDir), String(Date.now()));
+		// The marker names the daemon that wrote it. A bare file is not enough: a restart handoff or a kill during
+		// shutdown can leave the file behind, and only the watchdog of that exact daemon may act on it — a later
+		// generation's watchdog must ignore it instead of exiting unguarded.
+		await write(shutdownIntentPath(dataDir), JSON.stringify({ pid, at: Date.now() }));
 	} catch { /* shutdown must not fail on a marker */ }
 }

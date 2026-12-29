@@ -399,6 +399,60 @@ async function configureTuiHanoaSource(models:ReturnType<typeof createBotModels>
 					return {ok:false,code:failure.code,...(typeof failure.spanFeedback==='string'?{detail:failure.spanFeedback}:{})};
 				}
 			}
+
+			if(input.stage==='FIDELITY:reviewer'){
+				// FIDELITY reviewer pre-pin machine validation (repair 2026-12-29, live evidence
+				// src_3c25c3f6…: one random transcription typo in 446 occurrence citations quarantined
+				// the whole chain because nothing consumed the machine-decidable verdict). Artifact
+				// resolution mirrors intake exactly: the candidate payload and the compiled CONTENT
+				// analysis are both in custody BEFORE the fidelity pin (content/<src>/<digest>.analysis.json
+				// is written at CONTENT completion; the source-fidelity directory is written only after
+				// the pin succeeds, so it cannot be used here). The FIDELITY producer output is a byte-copy
+				// of the verified CONTENT producer body, so the predecessor body doubles as the preview
+				// producer bytes the deterministic validation requires. Advisory in the safe direction
+				// only: the engine re-validates the exact same bytes byte-for-byte at pin time, unchanged.
+				if(manifest?.schema!=='hanoa.source-fidelity-native-input.v1')
+					throw Error('SOURCE_DINOBOT_PREPIN_INPUT_UNSUPPORTED');
+				const fidelitySubject=manifest.subject as Record<string,unknown>|undefined;
+				const fidelitySourceId=typeof fidelitySubject?.sourceId==='string'?fidelitySubject.sourceId:'';
+				const fidelityCandidateDigest=typeof fidelitySubject?.reviewedCandidateDigest==='string'?fidelitySubject.reviewedCandidateDigest:'';
+				if(!/^src_[a-f0-9]{64}$/.test(fidelitySourceId)||!/^[a-f0-9]{64}$/.test(fidelityCandidateDigest)||
+					typeof fidelitySubject?.rawSha256!=='string'||typeof fidelitySubject?.candidatePayloadSha256!=='string'||
+					typeof fidelitySubject?.reviewedCandidateId!=='string'||fidelitySubject.reviewedCandidateId!=='cand_'+fidelityCandidateDigest.slice(0,24))
+					throw Error('SOURCE_DINOBOT_PREPIN_INPUT_UNSUPPORTED');
+				if(typeof input.predecessorBodyText!=='string')
+					throw Error('SOURCE_DINOBOT_PREPIN_PREDECESSOR_REQUIRED');
+				const fidelityReadPinned=async(file:string,expectedSha256:string):Promise<Buffer>=>{
+					let artifactBytes:Buffer;
+					try{artifactBytes=await readFile(file);}catch{throw Error('SOURCE_DINOBOT_PREPIN_INPUT_UNAVAILABLE');}
+					if(sha256hex(artifactBytes)!==expectedSha256)throw Error('SOURCE_DINOBOT_PREPIN_INPUT_CHANGED');
+					return artifactBytes;
+				};
+				const fidelityCustody=join(knowledgeDir,'candidates');
+				const fidelityCandidateBytes=await fidelityReadPinned(join(fidelityCustody,String(fidelitySubject.reviewedCandidateId)+'.json'),String(fidelitySubject.candidatePayloadSha256));
+				const fidelityAnalysisBytes=await fidelityReadPinned(join(fidelityCustody,'content',fidelitySourceId,fidelityCandidateDigest+'.analysis.json'),fidelityCandidateDigest);
+				let fidelitySourceBytes:Buffer, fidelitySourceScope:unknown;
+				try{
+					const bound=await intakeSources.createReadOnlyIntakeSourceStore({directory:join(knowledgeDir,'sources')}).readWithScope(fidelitySourceId);
+					if(!bound||bound.source?.status!=='SOURCE_CAPTURED'||!(bound.source?.bytes instanceof Uint8Array))
+						throw Error('SOURCE_DINOBOT_PREPIN_INPUT_UNAVAILABLE');
+					fidelitySourceBytes=Buffer.from(bound.source.bytes); fidelitySourceScope=bound.readScope;
+					if(sha256hex(fidelitySourceBytes)!==String(fidelitySubject.rawSha256))throw Error('SOURCE_DINOBOT_PREPIN_INPUT_CHANGED');
+				}catch(error){
+					if(error instanceof Error&&error.message.startsWith('SOURCE_DINOBOT_PREPIN'))throw error;
+					throw Error('SOURCE_DINOBOT_PREPIN_INPUT_UNAVAILABLE');
+				}
+				try{
+					engineRecord.validateSourceFidelityReviewBody({sourceBytes:fidelitySourceBytes,sourceScope:fidelitySourceScope,
+						selection:manifest.sourceSelection,baseCandidateBytes:fidelityCandidateBytes,baseAnalysisBytes:fidelityAnalysisBytes,
+						producerBytes:Buffer.from(input.predecessorBodyText,'utf8'),reviewBytes:Buffer.from(input.bodyText,'utf8')});
+					return {ok:true};
+				}catch(error){
+					if(!(error instanceof engineRecord.SourcePrivateError))throw error;
+					const failure=error as Error & {code:string;spanFeedback?:unknown};
+					return {ok:false,code:failure.code,...(typeof failure.spanFeedback==='string'?{detail:failure.spanFeedback}:{})};
+				}
+			}
 			if(manifest?.schema!=='hanoa.source-functional-concept-input.v1')
 				throw Error('SOURCE_DINOBOT_PREPIN_INPUT_UNSUPPORTED');
 			const subject=manifest.subject as Record<string,unknown>|undefined;
@@ -745,7 +799,10 @@ async function serve({ config, load }: PreparedManifest) {
 	function shutdown(signal: string): void {
 		shutdownTask ??= (async () => {
 			console.log(`dinobot: ${signal}, shutting down`);
-			await writeShutdownIntent(resolve(config.dataDir));
+			// A restart handoff is not a clean stop for the watchdog: the successor owns the port already,
+			// so the health probe itself vetoes any respawn. Writing an intent here would only race the
+			// successor's own boot and, worse, linger on disk as a false intent for the next generation.
+			if (!signal.startsWith("restart requested by")) await writeShutdownIntent(resolve(config.dataDir));
 			const result = await lifecycle.stop();
 			if (result.errors.length) console.error(new AggregateError(result.errors, "Daemon shutdown failed"));
 			process.exit(result.errors.length ? 1 : 0);

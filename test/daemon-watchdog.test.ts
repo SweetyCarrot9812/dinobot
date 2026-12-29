@@ -89,11 +89,12 @@ describe("watchdogScript", () => {
 			}
 			const respawns = JSON.parse(readFileSync(join(dir, ".watchdog", "respawns.json"), "utf8"));
 			expect(respawns.length).toBeGreaterThanOrEqual(1);
-			writeFileSync(shutdownIntentPath(dir), String(Date.now()));
+			writeFileSync(shutdownIntentPath(dir), JSON.stringify({ pid: 999999, at: Date.now() }));
 			const exitCode = await child.exited;
 			expect(exitCode).toBe(0);
 		} finally {
 			try { child.kill(); } catch { /* already gone */ }
+			await Bun.sleep(200);
 			rmSync(dir, { recursive: true, force: true });
 		}
 	}, 15_000);
@@ -102,11 +103,33 @@ describe("watchdogScript", () => {
 		const dir = mkdtempSync(join(tmpdir(), "watchdog-smoke-"));
 		try {
 			mkdirSync(join(dir, ".watchdog"), { recursive: true });
-			writeFileSync(shutdownIntentPath(dir), String(Date.now()));
+			writeFileSync(shutdownIntentPath(dir), JSON.stringify({ pid: 999999, at: Date.now() }));
 			const exitCode = await runScript(dir).exited;
 			expect(exitCode).toBe(0);
 			expect(existsSync(join(dir, ".watchdog", "respawns.json"))).toBe(false);
 		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	}, 15_000);
+
+	test("ignores a stale intent marker a dead generation left behind", async () => {
+		// The original unguarded-daemon bug: a restart handoff wrote the intent, the watchdog exited on it, and the
+		// next generation's watchdog exited too because the bare file never expired. The marker is pid-scoped now:
+		// a file naming any other daemon must be invisible to this watchdog.
+		const dir = mkdtempSync(join(tmpdir(), "watchdog-smoke-"));
+		const child = runScript(dir);
+		try {
+			mkdirSync(join(dir, ".watchdog"), { recursive: true });
+			writeFileSync(shutdownIntentPath(dir), JSON.stringify({ pid: 111111, at: Date.now() }));
+			const deadline = Date.now() + 10_000;
+			while (!existsSync(join(dir, ".watchdog", "respawns.json"))) {
+				if (Date.now() > deadline) throw new Error("watchdog exited on a foreign generation's intent marker");
+				await Bun.sleep(25);
+			}
+			expect(child.exitCode).toBeNull();
+		} finally {
+			try { child.kill(); } catch { /* already gone */ }
+			await Bun.sleep(200);
 			rmSync(dir, { recursive: true, force: true });
 		}
 	}, 15_000);
@@ -176,11 +199,13 @@ describe("startDaemonWatchdog", () => {
 });
 
 describe("writeShutdownIntent", () => {
-	test("writes the marker file the watchdog checks", async () => {
+	test("writes the marker file the watchdog checks, scoped to the daemon's pid", async () => {
 		const dir = mkdtempSync(join(tmpdir(), "watchdog-intent-"));
 		try {
-			await writeShutdownIntent(dir);
-			expect(existsSync(shutdownIntentPath(dir))).toBe(true);
+			await writeShutdownIntent(dir, undefined, 4321);
+			const marker = JSON.parse(readFileSync(shutdownIntentPath(dir), "utf8"));
+			expect(marker.pid).toBe(4321);
+			expect(Number.isSafeInteger(marker.at)).toBe(true);
 		} finally {
 			rmSync(dir, { recursive: true, force: true });
 		}
