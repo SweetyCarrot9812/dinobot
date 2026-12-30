@@ -496,7 +496,9 @@ test("wire UID follows the server-declared family effort roster", async () => {
 		[SWE_2_1, "low", "swe-2-1"],
 		[SWE_2_1, "medium", "swe-2-1-medium"],
 		[SWE_2_1, "high", "swe-2-1-high"],
-		[SWE_2_1, "xhigh", "swe-2-1-xhigh"],
+		// xhigh is unmapped on SWE_2_1 (2026-12-31, repeated model_error in production); upward-first
+		// normalization sends xhigh requests to the max lane.
+		[SWE_2_1, "xhigh", "swe-2-1-max"],
 		[SWE_2_1, "max", "swe-2-1-max"],
 	] as const) {
 		const fixture = wire();

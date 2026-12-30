@@ -27,17 +27,24 @@ export const SWE_2_FLASH: Model<"devin-agent"> = {
 
 /**
  * Authenticated GetCliModelConfigs roster, 2026-12-24. Unlike SWE-2, the family serves low and
- * xhigh lanes; the server-declared low lane is the bare family uid, and the family default is
- * medium. The parallel `-lightning` lanes (10x credit
+ * xhigh lanes in the interactive CLI; the server-declared low lane is the bare family uid, and
+ * the family default is medium. The parallel `-lightning` lanes (10x credit
  * multiplier, Ultrafast) stay unregistered, matching the SWE-2 roster. Zero rates are
  * promotional, not permanent billing guarantees.
+ *
+ * 2026-12-31: xhigh is intentionally unmapped even though the roster lists it. Production
+ * evidence (2026-12-23/24, Owner directive): xhigh requests through this provider failed with
+ * repeated model_error responses while high and max succeeded, so xhigh is withdrawn here and
+ * clampThinkingLevel's upward-first normalization sends any xhigh request to max instead. If
+ * the upstream lane is fixed, restore the xhigh mapping and the devin.test.ts expectation
+ * together.
  */
 export const SWE_2_1: Model<"devin-agent"> = {
 	id: "swe-2-1", name: "SWE-2.1", api: "devin-agent", provider: "devin",
 	baseUrl: SWE_2.baseUrl, reasoning: true, input: ["text"],
 	contextWindow: 262_144, maxTokens: 65_536,
 	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-	thinkingLevelMap: { off: null, minimal: null, low: "swe-2-1", medium: "swe-2-1-medium", high: "swe-2-1-high", xhigh: "swe-2-1-xhigh", max: "swe-2-1-max" },
+	thinkingLevelMap: { off: null, minimal: null, low: "swe-2-1", medium: "swe-2-1-medium", high: "swe-2-1-high", xhigh: null, max: "swe-2-1-max" },
 };
 
 function wireModelId(model: Model<string>, options?: SimpleStreamOptions): string {
